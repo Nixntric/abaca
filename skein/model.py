@@ -1,0 +1,502 @@
+"""Turns the PipeWire graph + BlueZ devices + Skein's config into the nodes
+and wires shown on the canvas, and turns wire edits back into PipeWire
+commands."""
+
+import json
+import os
+import re
+import time
+
+from gi.repository import GLib, GObject
+
+from .pwgraph import BUS_PREFIX, SILENCE_NAME
+
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+DEFAULT_CONFIG = {
+    "buses": [{"id": "bluetooth", "name": "Bluetooth", "icon": "bluetooth-active-symbolic"}],
+    "bus_routes": {},
+    "positions": {},
+    "view": None,
+}
+
+
+class CNode:
+    def __init__(self, key, kind, title, subtitle="", icon=None):
+        self.key = key
+        self.kind = kind          # stream | bus | sink | bt
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.pw_id = None
+        self.name = None          # pipewire node.name
+        self.active = False
+        self.volume = None
+        self.muted = False
+        self.mac = None
+        self.connected = True
+        self.connecting = False
+        self.is_default = False
+        self.app = None
+
+    @property
+    def has_in(self):
+        return self.kind in ("bus", "sink", "bt")
+
+    @property
+    def has_out(self):
+        return self.kind in ("stream", "bus")
+
+
+class Wire:
+    def __init__(self, src, dst, link_ids=(), dashed=False, active=False):
+        self.src, self.dst = src, dst
+        self.link_ids = list(link_ids)
+        self.dashed = dashed
+        self.active = active
+
+
+def _slug(name):
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "bus"
+    return s
+
+
+class Model(GObject.Object):
+    __gsignals__ = {
+        "changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "message": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+    }
+
+    def __init__(self, graph, bluez):
+        super().__init__()
+        self.g = graph
+        self.bt = bluez
+        self.config = self._load()
+        self.nodes = {}
+        self.wires = []
+        self.pending = {}         # stream pw id -> (dst_key, add, t)
+        self._attempts = {}       # key -> last attempt time
+        self._enforce_id = 0
+        self._save_id = 0
+        graph.connect("changed", lambda *_: self.rebuild())
+        bluez.connect("changed", lambda *_: self.rebuild())
+        bluez.connect("message", lambda _b, m: self.emit("message", m))
+
+    # ------------------------------------------------------------ config
+    def _load(self):
+        try:
+            with open(CONFIG_PATH) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        for k, v in DEFAULT_CONFIG.items():
+            cfg.setdefault(k, json.loads(json.dumps(v)))
+        return cfg
+
+    def save(self):
+        if self._save_id:
+            return
+
+        def do():
+            self._save_id = 0
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            tmp = CONFIG_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.config, f, indent=1)
+            os.replace(tmp, CONFIG_PATH)
+            return False
+
+        self._save_id = GLib.timeout_add(400, do)
+
+    def bus_cfg(self, bus_id):
+        for b in self.config["buses"]:
+            if b["id"] == bus_id:
+                return b
+        return None
+
+    # ------------------------------------------------------------ build view
+    def rebuild(self):
+        g = self.g
+        P = g.props
+        nodes = {}
+        by_id = {}
+        default = g.default_sink_name()
+        bt_seen = set()
+
+        for n in g.nodes():
+            p = P(n)
+            mc = p.get("media.class", "")
+            name = p.get("node.name", "")
+            state = (n.get("info") or {}).get("state")
+            c = None
+            if mc == "Stream/Output/Audio":
+                app = p.get("application.name") or p.get("node.description") or name
+                c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
+                          p.get("application.icon-name") or "audio-x-generic-symbolic")
+                c.app = app
+            elif mc == "Audio/Sink":
+                if name == SILENCE_NAME:
+                    continue
+                if name.startswith(BUS_PREFIX):
+                    bid = name[len(BUS_PREFIX):]
+                    cfg = self.bus_cfg(bid) or {}
+                    c = CNode(f"bus:{bid}", "bus", cfg.get("name") or p.get("node.description", bid),
+                              "Bus", cfg.get("icon") or "media-playlist-shuffle-symbolic")
+                elif name.startswith("bluez_output.") or p.get("api.bluez5.address"):
+                    mac = p.get("api.bluez5.address") or name.split(".")[1].replace("_", ":")
+                    mac = mac.upper()
+                    bt_seen.add(mac)
+                    c = CNode(f"bt:{mac}", "bt", p.get("node.description") or mac, "Bluetooth · connected",
+                              "bluetooth-active-symbolic")
+                    c.mac = mac
+                else:
+                    desc = p.get("node.description") or name
+                    icon = "audio-speakers-symbolic"
+                    low = (desc + name).lower()
+                    if "hdmi" in low or "displayport" in low:
+                        icon = "video-display-symbolic"
+                    elif "headphone" in low or "headset" in low:
+                        icon = "audio-headphones-symbolic"
+                    elif "usb" in low:
+                        icon = "audio-card-symbolic"
+                    c = CNode(f"sink:{name}", "sink", desc, "Output", icon)
+            if c is None:
+                continue
+            c.pw_id = n["id"]
+            c.name = name
+            c.active = state == "running"
+            c.volume, c.muted = g.volume(n)
+            c.is_default = c.kind in ("sink", "bt", "bus") and name == default
+            nodes[c.key] = c
+            by_id[n["id"]] = c
+
+        # paired Bluetooth audio devices that aren't connected
+        for mac, d in self.bt.devices.items():
+            key = f"bt:{mac.upper()}"
+            if key in nodes:
+                nodes[key].title = d.name
+                continue
+            c = CNode(key, "bt", d.name, "", "bluetooth-disabled-symbolic")
+            c.mac = mac.upper()
+            c.connected = False
+            c.connecting = mac in self.bt.connecting or (d.connected and mac.upper() not in bt_seen)
+            c.subtitle = "Connecting…" if c.connecting else "Not connected"
+            nodes[key] = c
+
+        # buses still being created
+        for b in self.config["buses"]:
+            key = f"bus:{b['id']}"
+            if key not in nodes:
+                c = CNode(key, "bus", b["name"], "Starting…", b.get("icon") or "media-playlist-shuffle-symbolic")
+                nodes[key] = c
+
+        # stream numbering when an app has several
+        counts = {}
+        for c in sorted((c for c in nodes.values() if c.kind == "stream"), key=lambda c: c.pw_id):
+            counts[c.app] = counts.get(c.app, 0) + 1
+            c.app_index = counts[c.app]
+        for c in nodes.values():
+            if c.kind == "stream" and counts[c.app] > 1:
+                c.title = f"{c.app} {c.app_index}"
+
+        # wires from real links
+        agg = {}
+        ports = {o["id"]: o for o in g.objects.values() if o.get("type", "").endswith(":Port")}
+        for l in g.links():
+            info = l.get("info") or {}
+            a, b = by_id.get(info.get("output-node-id")), by_id.get(info.get("input-node-id"))
+            if not a or not b or not a.has_out or not b.has_in or a is b:
+                continue
+            if a.kind == "bus":
+                port = ports.get(info.get("output-port-id"))
+                if port and not P(port).get("port.monitor"):
+                    continue
+            w = agg.get((a.key, b.key))
+            if not w:
+                w = agg[(a.key, b.key)] = Wire(a.key, b.key)
+            w.link_ids.append(l["id"])
+            if info.get("state") == "active" and a.active:
+                w.active = True
+        wires = list(agg.values())
+
+        # configured bus routes not (yet) realised
+        for bid, dsts in self.config["bus_routes"].items():
+            for dk in dsts:
+                if (f"bus:{bid}", dk) not in agg and f"bus:{bid}" in nodes and dk in nodes:
+                    wires.append(Wire(f"bus:{bid}", dk, dashed=True))
+        # stream moves waiting on a Bluetooth connection
+        now = time.time()
+        for sid, (dk, add, t) in list(self.pending.items()):
+            sk = f"stream:{sid}"
+            if sk not in nodes or now - t > 45:
+                del self.pending[sid]
+                continue
+            dn = nodes.get(dk)
+            if dn and dn.pw_id is None and not dn.connecting:
+                del self.pending[sid]  # connect failed
+                continue
+            if (sk, dk) not in agg:
+                wires.append(Wire(sk, dk, dashed=True))
+
+        self.nodes, self.wires = nodes, wires
+        self.emit("changed")
+        self._schedule_enforce()
+
+    # ------------------------------------------------------------ enforcement
+    def _try(self, key, every=3.0):
+        now = time.time()
+        if now - self._attempts.get(key, 0) < every:
+            return False
+        self._attempts[key] = now
+        return True
+
+    def _schedule_enforce(self):
+        if not self._enforce_id:
+            self._enforce_id = GLib.timeout_add(250, self._enforce)
+
+    def _enforce(self):
+        self._enforce_id = 0
+        g = self.g
+        if not g.objects:
+            return False
+        if not g.node_by_name(SILENCE_NAME) and self._try("silence", 5):
+            g.create_null_sink(SILENCE_NAME, "Nowhere (Skein)", hidden=True)
+        for b in self.config["buses"]:
+            if not g.node_by_name(BUS_PREFIX + b["id"]) and self._try("bus:" + b["id"], 5):
+                g.create_null_sink(BUS_PREFIX + b["id"], b["name"])
+        have = {(w.src, w.dst) for w in self.wires if not w.dashed}
+        for bid, dsts in self.config["bus_routes"].items():
+            src = self.nodes.get(f"bus:{bid}")
+            for dk in dsts:
+                dst = self.nodes.get(dk)
+                if not src or not dst or src.pw_id is None or dst.pw_id is None:
+                    continue
+                if (src.key, dk) not in have and self._try(("route", src.key, dk)):
+                    g.link_nodes(src.pw_id, dst.pw_id, monitor=True)
+        for sid, (dk, add, t) in list(self.pending.items()):
+            dst = self.nodes.get(dk)
+            if dst and dst.pw_id is not None:
+                del self.pending[sid]
+                self._connect_stream(self.nodes.get(f"stream:{sid}"), dst, add)
+        return False
+
+    # ------------------------------------------------------------ helpers
+    def wires_from(self, key, solid=True):
+        return [w for w in self.wires if w.src == key and (not solid or not w.dashed)]
+
+    def wires_to(self, key):
+        return [w for w in self.wires if w.dst == key]
+
+    def _owned_target(self, stream):
+        """The sink WirePlumber itself keeps this stream linked to."""
+        t = self.g.stream_target(stream.pw_id)
+        if t and self.g.node_by_name(t):
+            return t
+        return self.g.default_sink_name()
+
+    def _bus_reaches(self, start_key, goal_key):
+        seen, todo = set(), [start_key]
+        while todo:
+            k = todo.pop()
+            if k == goal_key:
+                return True
+            if k in seen or not k.startswith("bus:"):
+                continue
+            seen.add(k)
+            todo.extend(self.config["bus_routes"].get(k[4:], []))
+        return False
+
+    # ------------------------------------------------------------ actions
+    def connect(self, src_key, dst_key, add=False):
+        src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
+        if not src or not dst or not src.has_out or not dst.has_in or src is dst:
+            return
+        if src.kind == "bus":
+            if self._bus_reaches(dst_key, src_key):
+                self.emit("message", "That would make a loop.")
+                return
+            routes = self.config["bus_routes"].setdefault(src.key[4:], [])
+            if dst_key not in routes:
+                routes.append(dst_key)
+            self.save()
+            if dst.kind == "bt" and not dst.connected:
+                self.bt.connect_device(dst.mac)
+            self._attempts.pop(("route", src.key, dst_key), None)
+            self.rebuild()
+            return
+        # a stream
+        if src.pw_id is None:
+            return
+        if dst.pw_id is None:
+            if dst.kind == "bt":
+                self.pending[src.pw_id] = (dst_key, add, time.time())
+                self.bt.connect_device(dst.mac)
+                self.emit("message", f"Connecting to {dst.title}…")
+                self.rebuild()
+            return
+        self._connect_stream(src, dst, add)
+
+    def _connect_stream(self, src, dst, add):
+        if not src or src.pw_id is None or dst.pw_id is None:
+            return
+        g = self.g
+        current = self.wires_from(src.key)
+        if any(w.dst == dst.key for w in current) and add:
+            return
+        if add and current:
+            g.link_nodes(src.pw_id, dst.pw_id)
+            return
+        owned = self._owned_target(src)
+        for w in current:
+            dn = self.nodes.get(w.dst)
+            if dn and dn.name != owned and w.dst != dst.key:
+                for lid in w.link_ids:
+                    g.unlink(lid)
+        g.set_target(src.pw_id, dst.name)
+
+    def disconnect(self, src_key, dst_key):
+        src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
+        if not src or not dst:
+            return
+        if src.kind == "bus":
+            routes = self.config["bus_routes"].get(src.key[4:], [])
+            if dst_key in routes:
+                routes.remove(dst_key)
+                self.save()
+            for w in self.wires:
+                if w.src == src_key and w.dst == dst_key:
+                    for lid in w.link_ids:
+                        self.g.unlink(lid)
+            self.rebuild()
+            return
+        if src.pw_id in self.pending and self.pending[src.pw_id][0] == dst_key:
+            del self.pending[src.pw_id]
+            self.rebuild()
+            return
+        wire = next((w for w in self.wires_from(src_key) if w.dst == dst_key), None)
+        if not wire:
+            return
+        others = [w for w in self.wires_from(src_key) if w.dst != dst_key]
+        if dst.name == self._owned_target(src):
+            if others:
+                nxt = self.nodes[others[0].dst]
+                for lid in others[0].link_ids:
+                    self.g.unlink(lid)
+                self.g.set_target(src.pw_id, nxt.name)
+            else:
+                self.g.set_target(src.pw_id, SILENCE_NAME)
+        else:
+            for lid in wire.link_ids:
+                self.g.unlink(lid)
+
+    def reroute(self, src_key, old_key, new_key):
+        """Move one existing wire's far end from old_key to new_key."""
+        src, old, new = (self.nodes.get(k) for k in (src_key, old_key, new_key))
+        if not src or not old or not new or not new.has_in:
+            return
+        if src.kind == "bus":
+            if self._bus_reaches(new_key, src_key):
+                self.emit("message", "That would make a loop.")
+                return
+            self.disconnect(src_key, old_key)
+            self.connect(src_key, new_key, add=True)
+            return
+        others = [w for w in self.wires_from(src_key) if w.dst != old_key]
+        if not others or new.pw_id is None:
+            self.connect(src_key, new_key)
+            return
+        if old.name == self._owned_target(src):
+            for w in others:
+                if w.dst == new_key:
+                    for lid in w.link_ids:
+                        self.g.unlink(lid)
+            self.g.set_target(src.pw_id, new.name)
+        else:
+            wire = next((w for w in self.wires_from(src_key) if w.dst == old_key), None)
+            for lid in (wire.link_ids if wire else []):
+                self.g.unlink(lid)
+            if not any(w.dst == new_key for w in others):
+                self.g.link_nodes(src.pw_id, new.pw_id)
+
+    def silence(self, key):
+        n = self.nodes.get(key)
+        if not n:
+            return
+        if n.kind == "stream" and n.pw_id is not None:
+            for w in self.wires_from(key):
+                dn = self.nodes.get(w.dst)
+                if dn and dn.name != self._owned_target(n):
+                    for lid in w.link_ids:
+                        self.g.unlink(lid)
+            self.g.set_target(n.pw_id, SILENCE_NAME)
+        elif n.kind == "bus":
+            for dk in list(self.config["bus_routes"].get(key[4:], [])):
+                self.disconnect(key, dk)
+
+    def to_default(self, key):
+        n = self.nodes.get(key)
+        d = self.g.node_by_name(self.g.default_sink_name() or "")
+        if n and d:
+            self.connect(key, next((c.key for c in self.nodes.values() if c.pw_id == d["id"]), ""))
+
+    def add_bus(self, name):
+        name = name.strip() or "Bus"
+        base = _slug(name)
+        bid, i = base, 2
+        while self.bus_cfg(bid):
+            bid, i = f"{base}-{i}", i + 1
+        icon = "bluetooth-active-symbolic" if "bluetooth" in name.lower() else "media-playlist-shuffle-symbolic"
+        self.config["buses"].append({"id": bid, "name": name, "icon": icon})
+        self.save()
+        self._attempts.pop("bus:" + bid, None)
+        self.rebuild()
+        return f"bus:{bid}"
+
+    def rename_bus(self, key, name):
+        b = self.bus_cfg(key[4:])
+        if b and name.strip():
+            b["name"] = name.strip()
+            self.save()
+            self.rebuild()
+
+    def delete_bus(self, key):
+        bid = key[4:]
+        self.config["buses"] = [b for b in self.config["buses"] if b["id"] != bid]
+        self.config["bus_routes"].pop(bid, None)
+        for dsts in self.config["bus_routes"].values():
+            if key in dsts:
+                dsts.remove(key)
+        self.config["positions"].pop(key, None)
+        self.save()
+        n = self.nodes.get(key)
+        if n and n.pw_id is not None:
+            self.g.destroy(n.pw_id)
+        self.rebuild()
+
+    def make_default(self, key):
+        n = self.nodes.get(key)
+        if n and n.pw_id is not None:
+            self.g.set_default(n.pw_id)
+
+    def set_volume(self, key, v):
+        n = self.nodes.get(key)
+        if n and n.pw_id is not None:
+            n.volume = v
+            self.g.set_volume(n.pw_id, v)
+            self.emit("changed")
+
+    def toggle_mute(self, key):
+        n = self.nodes.get(key)
+        if n and n.pw_id is not None:
+            self.g.toggle_mute(n.pw_id)
+
+    def bt_toggle(self, key):
+        n = self.nodes.get(key)
+        if not n or not n.mac:
+            return
+        if n.connected:
+            self.bt.disconnect_device(n.mac)
+        else:
+            self.bt.connect_device(n.mac)
+            self.emit("message", f"Connecting to {n.title}…")

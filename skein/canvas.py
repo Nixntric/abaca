@@ -1,0 +1,880 @@
+"""The node editor: Blender-style boxes and wires, drawn with GTK4 snapshots."""
+
+import math
+import time
+
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango
+
+W = 224          # node width (world units)
+HEAD = 30        # header height
+H = 98           # node height
+SOCK_DY = HEAD + 19
+SOCK_R = 7
+SLIDER = (10, HEAD + 36, W - 20, 22)
+COLS = {"stream": 40, "bus": 400, "sink": 760, "bt": 760}
+
+HEADER_COL = {
+    "stream": (0.16, 0.42, 0.37),
+    "bus": (0.36, 0.25, 0.55),
+    "sink": (0.55, 0.30, 0.19),
+    "bt": (0.18, 0.35, 0.58),
+}
+SOCKET_COL = (0.78, 0.78, 0.16)
+SELECT_COL = (1.0, 0.63, 0.16)
+ACCENT = (0.28, 0.45, 0.70)
+
+
+def _rgb(cr, c, a=1.0):
+    cr.set_source_rgba(c[0], c[1], c[2], a)
+
+
+def _rrect(cr, x, y, w, h, r, top_only=False):
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    if top_only:
+        cr.line_to(x + w, y + h)
+        cr.line_to(x, y + h)
+    else:
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def _bezier_pts(x1, y1, x2, y2):
+    d = max(50.0, abs(x2 - x1) * 0.5)
+    return (x1, y1), (x1 + d, y1), (x2 - d, y2), (x2, y2)
+
+
+def _bez_at(p, t):
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = p
+    u = 1 - t
+    return (u**3 * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t**3 * x3,
+            u**3 * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t**3 * y3)
+
+
+def _seg_cross(a, b, c, d):
+    def ccw(p, q, r):
+        return (r[1] - p[1]) * (q[0] - p[0]) - (q[1] - p[1]) * (r[0] - p[0])
+    return (ccw(a, b, c) > 0) != (ccw(a, b, d) > 0) and (ccw(c, d, a) > 0) != (ccw(c, d, b) > 0)
+
+
+class Pen:
+    """The small slice of the cairo API this file uses, drawn with Gsk paths
+    on a Gtk.Snapshot (so no pycairo/gi-cairo bridge is needed)."""
+
+    def __init__(self, snap, widget):
+        self.s = snap
+        self.w = widget
+        self.b = Gsk.PathBuilder.new()
+        self.cur = (0.0, 0.0)
+        self.rgba = Gdk.RGBA()
+        self.lw = 1.0
+        self.dash = ([], 0.0)
+        self.stack = []
+        self.clips = 0
+        self._sub = False
+        self._open = False
+
+    # state
+    def save(self):
+        self.s.save()
+        self.stack.append((self.rgba.copy(), self.lw, self.dash, self.clips))
+        self.clips = 0
+
+    def restore(self):
+        for _ in range(self.clips):
+            self.s.pop()
+        self.rgba, self.lw, self.dash, self.clips = self.stack.pop()
+        self.s.restore()
+
+    def translate(self, x, y):
+        self.s.translate(Graphene.Point().init(x, y))
+
+    def scale(self, x, y):
+        self.s.scale(x, y)
+
+    def set_source_rgba(self, r, g, b, a=1.0):
+        self.rgba = Gdk.RGBA()
+        self.rgba.red, self.rgba.green, self.rgba.blue, self.rgba.alpha = r, g, b, a
+
+    def set_source_rgb(self, r, g, b):
+        self.set_source_rgba(r, g, b, 1.0)
+
+    def set_line_width(self, w):
+        self.lw = w
+
+    def set_dash(self, d, offset=0.0):
+        self.dash = (list(d), offset)
+
+    # path
+    def move_to(self, x, y):
+        self._open = True
+        self.b.move_to(x, y)
+        self.cur = (x, y)
+
+    def line_to(self, x, y):
+        self.b.line_to(x, y)
+        self.cur = (x, y)
+
+    def curve_to(self, x1, y1, x2, y2, x3, y3):
+        self.b.cubic_to(x1, y1, x2, y2, x3, y3)
+        self.cur = (x3, y3)
+
+    def rectangle(self, x, y, w, h):
+        self.b.add_rect(Graphene.Rect().init(x, y, w, h))
+
+    def new_sub_path(self):
+        self._sub = True
+
+    def close_path(self):
+        self.b.close()
+
+    def arc(self, cx, cy, r, a1, a2):
+        if a2 - a1 >= 2 * math.pi - 1e-6:
+            self.b.add_circle(Graphene.Point().init(cx, cy), r)
+            return
+        sx, sy = cx + r * math.cos(a1), cy + r * math.sin(a1)
+        if self._sub or not self._open:
+            self.b.move_to(sx, sy)
+        else:
+            self.b.line_to(sx, sy)
+        self._sub = False
+        self._open = True
+        n = max(1, int(math.ceil((a2 - a1) / (math.pi / 2))))
+        step = (a2 - a1) / n
+        k = 4 / 3 * math.tan(step / 4)
+        a = a1
+        for _ in range(n):
+            b = a + step
+            x0, y0 = cx + r * math.cos(a), cy + r * math.sin(a)
+            x3, y3 = cx + r * math.cos(b), cy + r * math.sin(b)
+            self.b.cubic_to(x0 - k * r * math.sin(a), y0 + k * r * math.cos(a),
+                            x3 + k * r * math.sin(b), y3 - k * r * math.cos(b), x3, y3)
+            a = b
+        self.cur = (cx + r * math.cos(a2), cy + r * math.sin(a2))
+
+    def _take(self, keep):
+        path = self.b.to_path()      # this also empties the builder
+        self.b = Gsk.PathBuilder.new()
+        if keep:
+            self.b.add_path(path)
+        else:
+            self._sub = False
+            self._open = False
+        return path
+
+    def fill(self, keep=False):
+        self.s.append_fill(self._take(keep), Gsk.FillRule.WINDING, self.rgba)
+
+    def fill_preserve(self):
+        self.fill(keep=True)
+
+    def stroke(self, keep=False):
+        st = Gsk.Stroke.new(self.lw)
+        st.set_line_cap(Gsk.LineCap.ROUND)
+        if self.dash[0]:
+            st.set_dash(self.dash[0])
+            st.set_dash_offset(self.dash[1])
+        self.s.append_stroke(self._take(keep), st, self.rgba)
+
+    def stroke_preserve(self):
+        self.stroke(keep=True)
+
+    def clip(self):
+        self.s.push_fill(self._take(False), Gsk.FillRule.WINDING)
+        self.clips += 1
+
+    def paint(self):
+        self.s.append_color(self.rgba, Graphene.Rect().init(-1e5, -1e5, 2e5, 2e5))
+
+    def show_layout(self, layout):
+        self.s.save()
+        self.translate(*self.cur)
+        self.s.append_layout(layout, self.rgba)
+        self.s.restore()
+
+
+class Canvas(Gtk.Widget):
+    def __init__(self, model, on_menu):
+        super().__init__()
+        self.m = model
+        self.on_menu = on_menu       # callback(kind, key_or_wire, x, y)
+        self.set_focusable(True)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        view = model.config.get("view") or [40, 30, 1.0]
+        self.ox, self.oy, self.zoom = view
+        self.auto_pos = {}
+        self.selected = None
+        self.hover = None
+        self.drag = None             # dict describing the gesture in progress
+        self.pointer = (0, 0)
+        self._icons = {}
+        self._tick = None
+        self._phase = 0.0
+
+        model.connect("changed", lambda *_: self.queue_draw())
+
+        d = Gtk.GestureDrag(button=1)
+        d.connect("drag-begin", self._l_begin)
+        d.connect("drag-update", self._l_update)
+        d.connect("drag-end", self._l_end)
+        self.add_controller(d)
+
+        mid = Gtk.GestureDrag(button=2)
+        mid.connect("drag-begin", lambda g, x, y: self._start_pan(x, y))
+        mid.connect("drag-update", self._pan_update)
+        mid.connect("drag-end", lambda *a: self._end_pan())
+        self.add_controller(mid)
+
+        r = Gtk.GestureDrag(button=3)
+        r.connect("drag-begin", self._r_begin)
+        r.connect("drag-update", self._r_update)
+        r.connect("drag-end", self._r_end)
+        self.add_controller(r)
+
+        dbl = Gtk.GestureClick(button=1)
+        dbl.connect("pressed", self._l_pressed)
+        self.add_controller(dbl)
+
+        mo = Gtk.EventControllerMotion()
+        mo.connect("motion", self._motion)
+        self.add_controller(mo)
+
+        sc = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+        sc.connect("scroll", self._scroll)
+        self.add_controller(sc)
+
+        z = Gtk.GestureZoom()
+        z.connect("begin", self._zoom_begin)
+        z.connect("scale-changed", self._zoom_changed)
+        self.add_controller(z)
+
+        self._tick = self.add_tick_callback(self._on_tick)
+
+    # ------------------------------------------------------------ geometry
+    def to_world(self, x, y):
+        return (x - self.ox) / self.zoom, (y - self.oy) / self.zoom
+
+    def to_screen(self, x, y):
+        return x * self.zoom + self.ox, y * self.zoom + self.oy
+
+    def pos_key(self, n):
+        if n.kind == "stream":
+            return f"app:{n.app}#{getattr(n, 'app_index', 1)}"
+        return n.key
+
+    def pos(self, n):
+        pk = self.pos_key(n)
+        p = self.m.config["positions"].get(pk) or self.auto_pos.get(pk)
+        if p:
+            return p
+        # find a free spot in the node's column
+        x = COLS[n.kind]
+        y = 150 if n.kind == "bus" else 40
+        others = [self.pos(o) for o in self.m.nodes.values()
+                  if o is not n and (self.pos_key(o) in self.m.config["positions"] or self.pos_key(o) in self.auto_pos)]
+        while any(abs(ox - x) < W and abs(oy - y) < H + 16 for ox, oy in others):
+            y += 24
+        if n.kind == "stream":
+            self.auto_pos[pk] = [x, y]       # apps come and go: session only
+        else:
+            self.m.config["positions"][pk] = [x, y]   # devices/buses: keep put
+            self.m.save()
+        return [x, y]
+
+    def layout(self):
+        """Place new nodes in a stable order (outputs, buses, then apps)."""
+        for n in sorted(self.ordered_nodes(), key=lambda n: n.kind == "stream"):
+            self.pos(n)
+
+    def ordered_nodes(self):
+        order = {"stream": 0, "bus": 1, "sink": 2, "bt": 3}
+        return sorted(self.m.nodes.values(), key=lambda n: (order[n.kind], n.pw_id is None, n.pw_id or 0, n.key))
+
+    def sock(self, n, side):
+        x, y = self.pos(n)
+        return (x if side == "in" else x + W, y + SOCK_DY)
+
+    def node_at(self, wx, wy, pad=0):
+        for n in reversed(self.ordered_nodes()):
+            x, y = self.pos(n)
+            if x - pad <= wx <= x + W + pad and y - pad <= wy <= y + H + pad:
+                return n
+        return None
+
+    def socket_at(self, wx, wy, radius=14):
+        best = None
+        for n in self.m.nodes.values():
+            for side, ok in (("in", n.has_in), ("out", n.has_out)):
+                if not ok:
+                    continue
+                sx, sy = self.sock(n, side)
+                d = math.hypot(sx - wx, sy - wy)
+                if d <= radius / max(self.zoom, 0.5) * 1.0 + 4 and (best is None or d < best[2]):
+                    best = (n, side, d)
+        return best[:2] if best else (None, None)
+
+    def wire_pts(self, w):
+        a, b = self.m.nodes.get(w.src), self.m.nodes.get(w.dst)
+        if not a or not b:
+            return None
+        return _bezier_pts(*self.sock(a, "out"), *self.sock(b, "in"))
+
+    def wire_at(self, wx, wy, tol=7):
+        for w in self.m.wires:
+            p = self.wire_pts(w)
+            if not p:
+                continue
+            for i in range(41):
+                x, y = _bez_at(p, i / 40)
+                if math.hypot(x - wx, y - wy) < tol / self.zoom:
+                    return w
+        return None
+
+    def frame_all(self):
+        ns = list(self.m.nodes.values())
+        if not ns:
+            return
+        ps = [self.pos(n) for n in ns]
+        x0 = min(p[0] for p in ps) - 40
+        y0 = min(p[1] for p in ps) - 40
+        x1 = max(p[0] for p in ps) + W + 40
+        y1 = max(p[1] for p in ps) + H + 40
+        vw, vh = max(self.get_width(), 200), max(self.get_height(), 200)
+        self.zoom = max(0.35, min(1.4, vw / (x1 - x0), vh / (y1 - y0)))
+        self.ox = (vw - (x1 - x0) * self.zoom) / 2 - x0 * self.zoom
+        self.oy = (vh - (y1 - y0) * self.zoom) / 2 - y0 * self.zoom
+        self._save_view()
+        self.queue_draw()
+
+    def auto_arrange(self):
+        self.m.config["positions"].clear()
+        self.auto_pos.clear()
+        self.m.save()
+        self.frame_all()
+
+    def _save_view(self):
+        self.m.config["view"] = [self.ox, self.oy, self.zoom]
+        self.m.save()
+
+    # ------------------------------------------------------------ input
+    def _mods(self, g):
+        return g.get_current_event_state()
+
+    def _l_pressed(self, g, n_press, x, y):
+        self.grab_focus()
+        if n_press == 2:
+            wx, wy = self.to_world(x, y)
+            n = self.node_at(wx, wy)
+            if n and n.kind == "bt" and not n.connected:
+                self.m.bt_toggle(n.key)
+
+    def _l_begin(self, g, x, y):
+        self.grab_focus()
+        wx, wy = self.to_world(x, y)
+        mods = self._mods(g)
+        shift = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+        ctrl = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        self.pointer = (x, y)
+        n, side = self.socket_at(wx, wy)
+        if n and side == "out":
+            self.drag = {"mode": "wire", "from": n, "side": "out", "shift": shift}
+            return
+        if n and side == "in":
+            ws = self.m.wires_to(n.key)
+            if ws:
+                w = ws[-1]
+                self.drag = {"mode": "wire", "from": self.m.nodes[w.src], "side": "out",
+                             "pickup": w, "shift": shift}
+            else:
+                self.drag = {"mode": "wire", "from": n, "side": "in", "shift": shift}
+            self.queue_draw()
+            return
+        n = self.node_at(wx, wy)
+        if n:
+            self.selected = n.key
+            nx, ny = self.pos(n)
+            lx, ly = wx - nx, wy - ny
+            sx, sy, sw, sh = SLIDER
+            if n.volume is not None and sx <= lx <= sx + sw and sy <= ly <= sy + sh:
+                self.drag = {"mode": "volume", "node": n}
+                self._set_vol_from(n, lx)
+                return
+            if n.volume is not None and W - 34 <= lx <= W - 4 and ly <= HEAD:
+                self.drag = {"mode": "mute", "node": n}
+                return
+            self.drag = {"mode": "move", "node": n, "start": (nx, ny)}
+            self.queue_draw()
+            return
+        self.selected = None
+        if ctrl:
+            self.drag = {"mode": "cut", "pts": [(wx, wy)]}
+        else:
+            self._start_pan(x, y)
+        self.queue_draw()
+
+    def _set_vol_from(self, n, lx):
+        sx, _, sw, _ = SLIDER
+        v = max(0.0, min(1.0, (lx - sx) / sw))
+        self.m.set_volume(n.key, v)
+
+    def _l_update(self, g, dx, dy):
+        ok, sx, sy = g.get_start_point()
+        x, y = sx + dx, sy + dy
+        self.pointer = (x, y)
+        d = self.drag
+        if not d:
+            return
+        wx, wy = self.to_world(x, y)
+        if d["mode"] == "move":
+            n = d["node"]
+            nx, ny = d["start"][0] + dx / self.zoom, d["start"][1] + dy / self.zoom
+            self.m.config["positions"][self.pos_key(n)] = [round(nx), round(ny)]
+        elif d["mode"] == "volume":
+            nx, _ = self.pos(d["node"])
+            self._set_vol_from(d["node"], wx - nx)
+        elif d["mode"] == "pan":
+            self._pan_update(g, dx, dy)
+        elif d["mode"] == "cut":
+            d["pts"].append((wx, wy))
+        elif d["mode"] == "wire":
+            d["target"] = self._drop_target(d, wx, wy)
+        self.queue_draw()
+
+    def _drop_target(self, d, wx, wy):
+        n, side = self.socket_at(wx, wy, radius=26)
+        want = "in" if d["side"] == "out" else "out"
+        if n is None or side != want:
+            n = self.node_at(wx, wy, pad=10)
+        if not n or n is d["from"]:
+            return None
+        if want == "in" and not n.has_in:
+            return None
+        if want == "out" and not n.has_out:
+            return None
+        return n
+
+    def _l_end(self, g, dx, dy):
+        d, self.drag = self.drag, None
+        if not d:
+            return
+        moved = math.hypot(dx, dy) > 4
+        if d["mode"] == "move" and moved:
+            self.m.save()
+        elif d["mode"] == "mute" and not moved:
+            self.m.toggle_mute(d["node"].key)
+        elif d["mode"] == "pan":
+            self._end_pan()
+        elif d["mode"] == "cut":
+            self._apply_cut(d["pts"])
+        elif d["mode"] == "wire":
+            self._finish_wire(d)
+        self.queue_draw()
+
+    def _finish_wire(self, d):
+        tgt = d.get("target")
+        src = d["from"]
+        if d["side"] == "in":
+            if tgt:
+                self.m.connect(tgt.key, src.key, add=d["shift"] or tgt.kind == "bus")
+            return
+        pick = d.get("pickup")
+        if pick:
+            if tgt is None:
+                self.m.disconnect(pick.src, pick.dst)
+            elif tgt.key != pick.dst:
+                self.m.reroute(pick.src, pick.dst, tgt.key)
+            return
+        if tgt:
+            self.m.connect(src.key, tgt.key, add=d["shift"] or src.kind == "bus")
+
+    def _apply_cut(self, pts):
+        if len(pts) < 2:
+            return
+        cut = []
+        for w in self.m.wires:
+            p = self.wire_pts(w)
+            if not p:
+                continue
+            curve = [_bez_at(p, i / 30) for i in range(31)]
+            hit = any(_seg_cross(curve[i], curve[i + 1], pts[j], pts[j + 1])
+                      for i in range(30) for j in range(len(pts) - 1))
+            if hit:
+                cut.append(w)
+        for w in cut:
+            self.m.disconnect(w.src, w.dst)
+
+    def _start_pan(self, x, y):
+        self.drag = {"mode": "pan", "o": (self.ox, self.oy)}
+
+    def _pan_update(self, g, dx, dy):
+        d = self.drag
+        if d and d["mode"] == "pan":
+            self.ox, self.oy = d["o"][0] + dx, d["o"][1] + dy
+            self.queue_draw()
+
+    def _end_pan(self):
+        self.drag = None
+        self._save_view()
+
+    def _r_begin(self, g, x, y):
+        self.grab_focus()
+        wx, wy = self.to_world(x, y)
+        if self._mods(g) & Gdk.ModifierType.CONTROL_MASK:
+            self.drag = {"mode": "cut", "pts": [(wx, wy)]}
+        else:
+            self.drag = {"mode": "rclick", "at": (x, y)}
+
+    def _r_update(self, g, dx, dy):
+        d = self.drag
+        if d and d["mode"] == "cut":
+            ok, sx, sy = g.get_start_point()
+            d["pts"].append(self.to_world(sx + dx, sy + dy))
+            self.queue_draw()
+
+    def _r_end(self, g, dx, dy):
+        d, self.drag = self.drag, None
+        if not d:
+            return
+        if d["mode"] == "cut":
+            self._apply_cut(d["pts"])
+        elif d["mode"] == "rclick" and math.hypot(dx, dy) < 6:
+            x, y = d["at"]
+            wx, wy = self.to_world(x, y)
+            n = self.node_at(wx, wy)
+            if n:
+                self.selected = n.key
+                self.on_menu("node", n.key, x, y)
+            else:
+                w = self.wire_at(wx, wy)
+                self.on_menu("wire" if w else "canvas", w, x, y)
+        self.queue_draw()
+
+    def _motion(self, c, x, y):
+        self.pointer = (x, y)
+        wx, wy = self.to_world(x, y)
+        n, side = self.socket_at(wx, wy)
+        h = (n.key, side) if n else None
+        if not h:
+            nn = self.node_at(wx, wy)
+            h = (nn.key, None) if nn else None
+        if h != self.hover:
+            self.hover = h
+            self.queue_draw()
+
+    def _zoom_at(self, x, y, factor):
+        nz = max(0.3, min(2.5, self.zoom * factor))
+        f = nz / self.zoom
+        self.ox = x - (x - self.ox) * f
+        self.oy = y - (y - self.oy) * f
+        self.zoom = nz
+        self.queue_draw()
+
+    def _scroll(self, c, dx, dy):
+        x, y = self.pointer
+        ctrl = c.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK
+        if c.get_unit() == Gdk.ScrollUnit.WHEEL or ctrl:
+            self._zoom_at(x, y, 1.1 ** (-dy if c.get_unit() == Gdk.ScrollUnit.WHEEL else -dy / 10))
+        else:
+            self.ox -= dx
+            self.oy -= dy
+            self.queue_draw()
+        GLib.timeout_add(500, lambda: (self._save_view(), False)[1])
+        return True
+
+    def _zoom_begin(self, g, seq):
+        self._z0 = self.zoom
+
+    def _zoom_changed(self, g, scale):
+        ok, cx, cy = g.get_bounding_box_center()
+        self._zoom_at(cx, cy, (self._z0 * scale) / self.zoom)
+
+    def _on_tick(self, widget, clock):
+        if any(w.active for w in self.m.wires) or any(n.connecting for n in self.m.nodes.values()):
+            self._phase = (clock.get_frame_time() / 1e6)
+            self.queue_draw()
+        return True
+
+    # ------------------------------------------------------------ drawing
+    def _icon(self, name, px):
+        key = (name, px)
+        if key not in self._icons:
+            theme = Gtk.IconTheme.get_for_display(self.get_display())
+            names = [name, "audio-x-generic-symbolic"]
+            self._icons[key] = theme.lookup_icon(names[0], names[1:], px, self.get_scale_factor(),
+                                                 Gtk.TextDirection.NONE, 0)
+        return self._icons[key]
+
+    def _layout(self, cr, text, size, bold=False, width=None):
+        lay = self.create_pango_layout(None)
+        fd = self.get_pango_context().get_font_description().copy()
+        fd.set_absolute_size(size * Pango.SCALE)
+        if bold:
+            fd.set_weight(Pango.Weight.BOLD)
+        lay.set_font_description(fd)
+        lay.set_text(text, -1)
+        if width:
+            lay.set_width(int(width * Pango.SCALE))
+            lay.set_ellipsize(Pango.EllipsizeMode.END)
+        return lay
+
+    def do_snapshot(self, snap):
+        vw, vh = self.get_width(), self.get_height()
+        self.layout()
+        snap.push_clip(Graphene.Rect().init(0, 0, vw, vh))
+        cr = Pen(snap, self)
+        self._draw_bg(cr, vw, vh)
+        cr.save()
+        cr.translate(self.ox, self.oy)
+        cr.scale(self.zoom, self.zoom)
+        hot = self.selected or (self.hover[0] if self.hover else None)
+        for w in self.m.wires:
+            if self.drag and self.drag.get("pickup") is w:
+                continue
+            self._draw_wire(cr, w, hot)
+        for n in self.ordered_nodes():
+            self._draw_node(cr, n)
+        cr.restore()
+
+        # icons on top of headers
+        for n in self.ordered_nodes():
+            x, y = self.pos(n)
+            px = max(8, int(round(18 * self.zoom)))
+            sx, sy = self.to_screen(x + 9, y + 6)
+            icon = self._icon(n.icon, px)
+            if not icon:
+                continue
+            snap.save()
+            snap.translate(Graphene.Point().init(sx, sy))
+            if n.icon.endswith("-symbolic"):
+                c = Gdk.RGBA()
+                c.parse("rgba(255,255,255,0.92)")
+                try:
+                    icon.snapshot_symbolic(snap, px, px, [c])
+                except Exception:
+                    icon.snapshot(snap, px, px)
+            else:
+                icon.snapshot(snap, px, px)
+            snap.restore()
+
+        cr.save()
+        cr.translate(self.ox, self.oy)
+        cr.scale(self.zoom, self.zoom)
+        self._draw_overlay(cr)
+        cr.restore()
+        snap.pop()
+
+    def _draw_bg(self, cr, vw, vh):
+        cr.set_source_rgb(0.114, 0.114, 0.114)
+        cr.paint()
+        step = 25 * self.zoom
+        if step < 8:
+            return
+        for big, col in ((False, 0.145), (True, 0.17)):
+            s = step * (5 if big else 1)
+            cr.set_source_rgb(col, col, col)
+            cr.set_line_width(1)
+            x = self.ox % s
+            while x < vw:
+                cr.move_to(int(x) + 0.5, 0)
+                cr.line_to(int(x) + 0.5, vh)
+                x += s
+            y = self.oy % s
+            while y < vh:
+                cr.move_to(0, int(y) + 0.5)
+                cr.line_to(vw, int(y) + 0.5)
+                y += s
+            cr.stroke()
+
+    def _draw_wire(self, cr, w, hot):
+        p = self.wire_pts(w)
+        if not p:
+            return
+        is_hot = hot in (w.src, w.dst)
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = p
+        cr.move_to(x0, y0)
+        cr.curve_to(x1, y1, x2, y2, x3, y3)
+        cr.set_source_rgba(0, 0, 0, 0.5)
+        cr.set_line_width(5)
+        cr.stroke_preserve()
+        if w.dashed:
+            cr.set_dash([7, 6], -self._phase * 30)
+        if is_hot:
+            _rgb(cr, SELECT_COL)
+        elif w.active:
+            cr.set_source_rgb(0.86, 0.86, 0.86)
+        else:
+            cr.set_source_rgb(0.52, 0.52, 0.52)
+        cr.set_line_width(2.6 if (w.active or is_hot) else 2)
+        cr.stroke()
+        cr.set_dash([])
+        if w.active and not w.dashed:
+            # little pulses travelling along the wire while audio plays
+            for k in range(3):
+                t = ((self._phase * 0.6) + k / 3) % 1.0
+                x, y = _bez_at(p, t)
+                cr.arc(x, y, 3, 0, 2 * math.pi)
+                cr.set_source_rgba(1, 1, 1, 0.75)
+                cr.fill()
+
+    def _draw_node(self, cr, n):
+        x, y = self.pos(n)
+        dim = n.pw_id is None
+        sel = self.selected == n.key
+        drag = self.drag
+        target = drag and drag.get("mode") == "wire" and drag.get("target") is n
+
+        # shadow
+        _rrect(cr, x + 2, y + 4, W, H, 7)
+        cr.set_source_rgba(0, 0, 0, 0.35)
+        cr.fill()
+        # body
+        _rrect(cr, x, y, W, H, 7)
+        cr.set_source_rgba(0.19, 0.19, 0.19, 0.6 if dim else 0.97)
+        cr.fill()
+        # header
+        _rrect(cr, x, y, W, HEAD, 7, top_only=True)
+        _rgb(cr, HEADER_COL[n.kind], 0.45 if dim else 1)
+        cr.fill()
+        # outline
+        _rrect(cr, x, y, W, H, 7)
+        if sel or target:
+            _rgb(cr, SELECT_COL)
+            cr.set_line_width(2)
+        else:
+            cr.set_source_rgb(0.08, 0.08, 0.08)
+            cr.set_line_width(1.2)
+        cr.stroke()
+
+        # title
+        lay = self._layout(cr, n.title, 13, bold=True, width=W - 70)
+        cr.move_to(x + 34, y + 6)
+        cr.set_source_rgba(1, 1, 1, 0.6 if dim else 0.95)
+        cr.show_layout(lay)
+
+        # default marker / mute glyph
+        if n.volume is not None:
+            self._draw_speaker(cr, x + W - 26, y + 8, n.muted)
+        if n.is_default:
+            cr.arc(x + W - 36, y + HEAD / 2, 3.5, 0, 2 * math.pi)
+            _rgb(cr, SELECT_COL)
+            cr.fill()
+
+        # subtitle row
+        sub = n.subtitle or ""
+        if n.kind == "stream":
+            sub = (sub or "Audio") + ("" if n.active else "  · idle")
+        elif n.is_default:
+            sub = (sub + " · default").strip(" ·")
+        lay = self._layout(cr, sub, 11.5, width=W - 36)
+        cr.move_to(x + 18, y + HEAD + 10)
+        cr.set_source_rgba(0.8, 0.8, 0.8, 0.5 if dim else 0.85)
+        cr.show_layout(lay)
+
+        # volume slider
+        sx, sy, sw, sh = SLIDER
+        _rrect(cr, x + sx, y + sy, sw, sh, 5)
+        cr.set_source_rgb(*((0.33,) * 3 if not dim else (0.25,) * 3))
+        cr.fill()
+        if n.volume is not None:
+            frac = max(0.0, min(1.0, n.volume))
+            if frac > 0:
+                cr.save()
+                _rrect(cr, x + sx, y + sy, sw, sh, 5)
+                cr.clip()
+                cr.rectangle(x + sx, y + sy, sw * frac, sh)
+                _rgb(cr, (0.4, 0.4, 0.4) if n.muted else ACCENT)
+                cr.fill()
+                cr.restore()
+            label = "Muted" if n.muted else f"Volume  {round(n.volume * 100)}%"
+        elif n.kind == "bt" and not n.connected:
+            label = "Connecting…" if n.connecting else "Double-click or wire to connect"
+        else:
+            label = "—"
+        lay = self._layout(cr, label, 11)
+        _, lr = lay.get_pixel_extents()
+        cr.move_to(x + sx + (sw - lr.width) / 2, y + sy + (sh - lr.height) / 2 - 1)
+        cr.set_source_rgba(1, 1, 1, 0.5 if dim else 0.9)
+        cr.show_layout(lay)
+
+        # sockets
+        for side, ok in (("in", n.has_in), ("out", n.has_out)):
+            if not ok:
+                continue
+            sx2, sy2 = self.sock(n, side)
+            hov = self.hover == (n.key, side)
+            cr.arc(sx2, sy2, SOCK_R + (1.5 if hov else 0), 0, 2 * math.pi)
+            _rgb(cr, SOCKET_COL, 0.55 if dim else 1)
+            cr.fill_preserve()
+            cr.set_source_rgb(0.08, 0.08, 0.08)
+            cr.set_line_width(1.4)
+            cr.stroke()
+
+    def _draw_speaker(self, cr, x, y, muted):
+        cr.save()
+        cr.set_source_rgba(1, 1, 1, 0.85)
+        cr.move_to(x, y + 5)
+        cr.line_to(x + 4, y + 5)
+        cr.line_to(x + 9, y + 1)
+        cr.line_to(x + 9, y + 13)
+        cr.line_to(x + 4, y + 9)
+        cr.line_to(x, y + 9)
+        cr.close_path()
+        cr.fill()
+        cr.set_line_width(1.6)
+        if muted:
+            cr.move_to(x + 12, y + 4)
+            cr.line_to(x + 18, y + 10)
+            cr.move_to(x + 18, y + 4)
+            cr.line_to(x + 12, y + 10)
+        else:
+            cr.arc(x + 9, y + 7, 5, -0.8, 0.8)
+            cr.new_sub_path()
+            cr.arc(x + 9, y + 7, 9, -0.8, 0.8)
+        cr.stroke()
+        cr.restore()
+
+    def _draw_overlay(self, cr):
+        d = self.drag
+        if not d:
+            return
+        if d["mode"] == "wire":
+            src = d["from"]
+            px, py = self.to_world(*self.pointer)
+            tgt = d.get("target")
+            if d["side"] == "out":
+                a = self.sock(src, "out")
+                b = self.sock(tgt, "in") if tgt else (px, py)
+            else:
+                a = self.sock(tgt, "out") if tgt else (px, py)
+                b = self.sock(src, "in")
+            p = _bezier_pts(*a, *b)
+            cr.move_to(*p[0])
+            cr.curve_to(*p[1], *p[2], *p[3])
+            cr.set_source_rgba(0, 0, 0, 0.5)
+            cr.set_line_width(5)
+            cr.stroke_preserve()
+            _rgb(cr, SELECT_COL if tgt else (0.9, 0.9, 0.9))
+            cr.set_line_width(2.6)
+            cr.stroke()
+            if d.get("pickup") and not tgt:
+                lay = self._layout(cr, "release to disconnect", 11)
+                cr.move_to(px + 12, py + 8)
+                cr.set_source_rgba(1, 1, 1, 0.7)
+                cr.show_layout(lay)
+            elif d.get("shift") and tgt:
+                lay = self._layout(cr, "+ also send here", 11)
+                cr.move_to(px + 12, py + 8)
+                cr.set_source_rgba(1, 1, 1, 0.7)
+                cr.show_layout(lay)
+        elif d["mode"] == "cut" and len(d["pts"]) > 1:
+            cr.move_to(*d["pts"][0])
+            for p in d["pts"][1:]:
+                cr.line_to(*p)
+            cr.set_dash([5, 4])
+            cr.set_source_rgba(1, 0.4, 0.3, 0.9)
+            cr.set_line_width(1.6 / self.zoom)
+            cr.stroke()
+            cr.set_dash([])

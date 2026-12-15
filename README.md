@@ -1,0 +1,24 @@
+# Skein
+
+A Blender-style node editor for routing audio on PipeWire. Apps (and browser
+tabs, where the browser gives each its own stream) are nodes on the left,
+outputs on the right, and buses in between. Drag wires to route.
+
+* Drag an app's socket to an output: it moves there.
+* Shift+drag: also send it to another output.
+* Drag a wire's end off an output to re-plug it; drop on empty space to unplug.
+* Ctrl+drag across wires to cut them. Right-click anything for a menu.
+* **Buses** are junctions (`+ Bus`, or Shift+A). The default *Bluetooth* bus
+  lets you wire app → Bluetooth → speaker. Bus wiring is saved and re-applied
+  when a device reconnects.
+* Paired Bluetooth speakers show even when disconnected; wiring to one (or
+  double-clicking it) connects it, and the app moves over once it's up.
+* An app with no wires is silent (routed to a hidden "Nowhere" sink).
+
+Run `bin/skein`. Closing the window keeps it running in the background to
+maintain bus routes; Quit is in the menu. "Start at login" is in the menu too.
+
+Needs: PipeWire + WirePlumber (`pw-dump`, `pw-link`, `pw-metadata`, `pw-cli`,
+`wpctl`), BlueZ, Python 3 with PyGObject, GTK 4 and libadwaita. No other deps.
+
+Config: `~/.config/skein/config.json`.
