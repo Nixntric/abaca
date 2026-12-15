@@ -15,6 +15,10 @@ outputs on the right, and buses in between. Drag wires to route.
   double-clicking it) connects it, and the app moves over once it's up.
 * An app with no wires is silent (routed to a hidden "Nowhere" sink).
 
+Your microphones appear on the left. **Virtual mics** (Add → Virtual mic, or
+Shift+M) are fake microphones other apps (Discord, OBS, Zoom…) can select;
+wire a mic, an app or a bus into one. Mic wiring is saved like bus wiring.
+
 Run `bin/skein`. Closing the window keeps it running in the background to
 maintain bus routes; Quit is in the menu. "Start at login" is in the menu too.
 

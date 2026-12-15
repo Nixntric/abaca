@@ -11,6 +11,7 @@ from gi.repository import GLib, GObject
 
 SILENCE_NAME = "skein.silence"
 BUS_PREFIX = "skein.bus."
+VMIC_PREFIX = "skein.vmic."
 
 
 def _spa_str(s):
@@ -138,6 +139,13 @@ class PwGraph(GObject.Object):
                 return v.get("name") if isinstance(v, dict) else v
         return None
 
+    def default_source_name(self):
+        for m in self.metadata():
+            if m.get("subject") == 0 and m.get("key") == "default.audio.source":
+                v = m.get("value")
+                return v.get("name") if isinstance(v, dict) else v
+        return None
+
     def volume(self, node):
         """(volume 0..1 in wpctl's cubic scale, muted) or (None, None)."""
         params = (node.get("info") or {}).get("params") or {}
@@ -196,18 +204,18 @@ class PwGraph(GObject.Object):
             pairs.append((o["id"], tgt["id"]))
         return pairs
 
-    def create_null_sink(self, name, description, hidden=False):
+    def create_null_sink(self, name, description, hidden=False, media_class="Audio/Sink"):
         props = {
             "factory.name": "support.null-audio-sink",
             "node.name": _spa_str(name),
             "node.description": _spa_str(description),
-            "media.class": "Audio/Sink",
+            "media.class": _spa_str(media_class),
             "object.linger": "true",
             "audio.position": "[ FL FR ]",
             "priority.session": "0",
             "priority.driver": "0",
             "monitor.channel-volumes": "true",
-            "device.icon-name": _spa_str("audio-card"),
+            "device.icon-name": _spa_str("audio-input-microphone" if "Source" in media_class else "audio-card"),
         }
         if hidden:
             props["node.virtual"] = "true"

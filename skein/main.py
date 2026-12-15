@@ -14,7 +14,7 @@ from .canvas import Canvas  # noqa: E402
 from .model import Model  # noqa: E402
 from .pwgraph import PwGraph  # noqa: E402
 
-APP_ID = "io.github.nixntric.Skein"
+APP_ID = os.environ.get("SKEIN_APP_ID", "io.github.nixntric.Skein")  # override for testing
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "skein.desktop")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -30,13 +30,20 @@ A bus is a junction: wire apps into it, then wire it to one or more outputs. \
 Plain drags from a bus add outputs instead of replacing them. Skein remembers \
 bus wiring and puts it back when a device reconnects.
 
+<b>Mics and virtual mics</b>
+Your microphones are the red nodes on the left. A virtual mic (Add → Virtual \
+mic, or Shift+M) is a fake microphone that other apps such as Discord, OBS or \
+Zoom can pick. Wire a real mic, an app or a bus into it to send that sound to \
+them. Wiring an app into a virtual mic adds a copy, so you still hear it. \
+Mic wiring is saved like bus wiring.
+
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
 
 <b>Moving around</b>
 Drag empty space or middle-drag to pan. Touchpad scroll pans, pinch or \
 Ctrl+scroll zooms; a mouse wheel zooms. <b>Home</b> frames everything, \
-<b>Shift+A</b> adds a bus, <b>Delete</b> removes the selected bus.
+<b>Shift+A</b> adds a bus, <b>Shift+M</b> a virtual mic, <b>Delete</b> removes the selected one.
 
 An app with no wires is silent. Closing the window keeps Skein running so \
 bus routes stay in place; use Quit in the menu to stop it."""
@@ -54,9 +61,11 @@ class Window(Adw.ApplicationWindow):
         m.connect("message", lambda _m, msg: self.toast(msg))
 
         header = Adw.HeaderBar()
-        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add bus (Shift+A)")
-        add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Bus"))
-        add.connect("clicked", lambda *_: self.add_bus_dialog())
+        addm = Gio.Menu()
+        addm.append("Bus  (Shift+A)", "win.add-bus")
+        addm.append("Virtual mic  (Shift+M)", "win.add-vmic")
+        add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add a bus or virtual mic")
+        add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add"))
         header.pack_start(add)
         fit = Gtk.Button(icon_name="zoom-fit-best-symbolic", tooltip_text="Frame all (Home)")
         fit.connect("clicked", lambda *_: self.canvas.frame_all())
@@ -74,6 +83,8 @@ class Window(Adw.ApplicationWindow):
         self.set_content(tv)
 
         for name, cb in (("arrange", lambda *_: self.canvas.auto_arrange()),
+                         ("add-bus", lambda *_: self.add_bus_dialog()),
+                         ("add-vmic", lambda *_: self.add_vmic_dialog()),
                          ("help", lambda *_: self.show_help())):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -102,12 +113,15 @@ class Window(Adw.ApplicationWindow):
         if name in ("A", "a") and shift:
             self.add_bus_dialog()
             return True
+        if name in ("M", "m") and shift:
+            self.add_vmic_dialog()
+            return True
         if name == "Home":
             self.canvas.frame_all()
             return True
         if name in ("Delete", "x", "BackSpace") and self.canvas.selected:
             n = self.app.model.nodes.get(self.canvas.selected)
-            if n and n.kind == "bus":
+            if n and n.kind in ("bus", "vmic"):
                 self.app.model.delete_bus(n.key)
                 return True
         return False
@@ -131,6 +145,12 @@ class Window(Adw.ApplicationWindow):
             self.canvas.selected = key
         self._entry_dialog("New bus", "Bus", "Add", made)
 
+    def add_vmic_dialog(self):
+        def made(name):
+            self.canvas.selected = self.app.model.add_vmic(name)
+            self.toast(f"“{name.strip() or 'Virtual mic'}” now shows up as a microphone in other apps")
+        self._entry_dialog("New virtual mic", "Skein Mic", "Add", made)
+
     def show_help(self):
         d = Adw.AlertDialog(heading="Using Skein", body=HELP, body_use_markup=True)
         d.add_response("ok", "Got it")
@@ -142,6 +162,7 @@ class Window(Adw.ApplicationWindow):
         items = []
         if kind == "canvas":
             items = [("Add bus…", self.add_bus_dialog),
+                     ("Add virtual mic…", self.add_vmic_dialog),
                      ("Frame all", self.canvas.frame_all),
                      ("Tidy layout", self.canvas.auto_arrange)]
         elif kind == "wire":
@@ -159,6 +180,14 @@ class Window(Adw.ApplicationWindow):
                             "Rename bus", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                          ("Unplug outputs", lambda: m.silence(n.key)),
                          ("Delete bus", lambda: m.delete_bus(n.key))]
+            elif n.kind == "source":
+                items = [("Make default microphone", lambda: m.make_default(n.key)),
+                         ("Unplug all", lambda: m.silence(n.key))]
+            elif n.kind == "vmic":
+                items = [("Rename…", lambda: self._entry_dialog(
+                            "Rename virtual mic", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
+                         ("Make default microphone", lambda: m.make_default(n.key)),
+                         ("Delete virtual mic", lambda: m.delete_bus(n.key))]
             elif n.kind == "sink":
                 items = [("Make default output", lambda: m.make_default(n.key))]
             elif n.kind == "bt":

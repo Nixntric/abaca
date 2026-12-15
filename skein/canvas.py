@@ -11,13 +11,15 @@ H = 98           # node height
 SOCK_DY = HEAD + 19
 SOCK_R = 7
 SLIDER = (10, HEAD + 36, W - 20, 22)
-COLS = {"stream": 40, "bus": 400, "sink": 760, "bt": 760}
+COLS = {"stream": 40, "source": 40, "bus": 400, "sink": 760, "bt": 760, "vmic": 760}
 
 HEADER_COL = {
     "stream": (0.16, 0.42, 0.37),
     "bus": (0.36, 0.25, 0.55),
     "sink": (0.55, 0.30, 0.19),
     "bt": (0.18, 0.35, 0.58),
+    "source": (0.55, 0.22, 0.32),
+    "vmic": (0.27, 0.45, 0.20),
 }
 SOCKET_COL = (0.78, 0.78, 0.16)
 SELECT_COL = (1.0, 0.63, 0.16)
@@ -272,7 +274,7 @@ class Canvas(Gtk.Widget):
             return p
         # find a free spot in the node's column
         x = COLS[n.kind]
-        y = 150 if n.kind == "bus" else 40
+        y = {"bus": 150, "source": 330}.get(n.kind, 40)
         others = [self.pos(o) for o in self.m.nodes.values()
                   if o is not n and (self.pos_key(o) in self.m.config["positions"] or self.pos_key(o) in self.auto_pos)]
         while any(abs(ox - x) < W and abs(oy - y) < H + 16 for ox, oy in others):
@@ -290,7 +292,7 @@ class Canvas(Gtk.Widget):
             self.pos(n)
 
     def ordered_nodes(self):
-        order = {"stream": 0, "bus": 1, "sink": 2, "bt": 3}
+        order = {"stream": 0, "source": 1, "bus": 2, "sink": 3, "bt": 4, "vmic": 5}
         return sorted(self.m.nodes.values(), key=lambda n: (order[n.kind], n.pw_id is None, n.pw_id or 0, n.key))
 
     def sock(self, n, side):
@@ -478,7 +480,7 @@ class Canvas(Gtk.Widget):
         src = d["from"]
         if d["side"] == "in":
             if tgt:
-                self.m.connect(tgt.key, src.key, add=d["shift"] or tgt.kind == "bus")
+                self.m.connect(tgt.key, src.key, add=d["shift"] or tgt.saved_routes)
             return
         pick = d.get("pickup")
         if pick:
@@ -488,7 +490,7 @@ class Canvas(Gtk.Widget):
                 self.m.reroute(pick.src, pick.dst, tgt.key)
             return
         if tgt:
-            self.m.connect(src.key, tgt.key, add=d["shift"] or src.kind == "bus")
+            self.m.connect(src.key, tgt.key, add=d["shift"] or src.saved_routes)
 
     def _apply_cut(self, pts):
         if len(pts) < 2:

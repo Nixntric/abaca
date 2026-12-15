@@ -9,14 +9,15 @@ import time
 
 from gi.repository import GLib, GObject
 
-from .pwgraph import BUS_PREFIX, SILENCE_NAME
+from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 DEFAULT_CONFIG = {
     "buses": [{"id": "bluetooth", "name": "Bluetooth", "icon": "bluetooth-active-symbolic"}],
-    "bus_routes": {},
+    "vmics": [],
+    "routes": {},             # wired source/bus key -> [destination keys]
     "positions": {},
     "view": None,
 }
@@ -25,7 +26,7 @@ DEFAULT_CONFIG = {
 class CNode:
     def __init__(self, key, kind, title, subtitle="", icon=None):
         self.key = key
-        self.kind = kind          # stream | bus | sink | bt
+        self.kind = kind          # stream | source | bus | sink | bt | vmic
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
@@ -42,11 +43,16 @@ class CNode:
 
     @property
     def has_in(self):
-        return self.kind in ("bus", "sink", "bt")
+        return self.kind in ("bus", "sink", "bt", "vmic")
 
     @property
     def has_out(self):
-        return self.kind in ("stream", "bus")
+        return self.kind in ("stream", "source", "bus")
+
+    @property
+    def saved_routes(self):
+        """Buses and mics: Skein owns their wiring and keeps it in config."""
+        return self.kind in ("bus", "source")
 
 
 class Wire:
@@ -92,6 +98,8 @@ class Model(GObject.Object):
             cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         for k, v in DEFAULT_CONFIG.items():
             cfg.setdefault(k, json.loads(json.dumps(v)))
+        for bid, dsts in cfg.pop("bus_routes", {}).items():   # pre-1.1 config
+            cfg["routes"].setdefault(f"bus:{bid}", []).extend(dsts)
         return cfg
 
     def save(self):
@@ -115,6 +123,17 @@ class Model(GObject.Object):
                 return b
         return None
 
+    def virt_cfg(self, key):
+        """Config entry for a bus:… or vmic:… key."""
+        kind, _, vid = key.partition(":")
+        for b in self.config.get({"bus": "buses", "vmic": "vmics"}.get(kind, ""), []):
+            if b["id"] == vid:
+                return b
+        return None
+
+    def routes(self, key):
+        return self.config["routes"].get(key, [])
+
     # ------------------------------------------------------------ build view
     def rebuild(self):
         g = self.g
@@ -122,6 +141,7 @@ class Model(GObject.Object):
         nodes = {}
         by_id = {}
         default = g.default_sink_name()
+        default_src = g.default_source_name()
         bt_seen = set()
 
         for n in g.nodes():
@@ -135,6 +155,20 @@ class Model(GObject.Object):
                 c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
                           p.get("application.icon-name") or "audio-x-generic-symbolic")
                 c.app = app
+            elif mc == "Audio/Source" and not p.get("node.name", "").startswith(VMIC_PREFIX):
+                desc = p.get("node.description") or name
+                low = (desc + name).lower()
+                icon = "audio-input-microphone-symbolic"
+                if "bluez" in low or "bluetooth" in low:
+                    icon = "bluetooth-active-symbolic"
+                elif "headset" in low or "headphone" in low:
+                    icon = "audio-headset-symbolic"
+                c = CNode(f"source:{name}", "source", desc, "Input", icon)
+            elif mc == "Audio/Source/Virtual" and name.startswith(VMIC_PREFIX):
+                vid = name[len(VMIC_PREFIX):]
+                cfg = self.virt_cfg(f"vmic:{vid}") or {}
+                c = CNode(f"vmic:{vid}", "vmic", cfg.get("name") or p.get("node.description", vid),
+                          "Virtual mic", "audio-input-microphone-symbolic")
             elif mc == "Audio/Sink":
                 if name == SILENCE_NAME:
                     continue
@@ -167,7 +201,8 @@ class Model(GObject.Object):
             c.name = name
             c.active = state == "running"
             c.volume, c.muted = g.volume(n)
-            c.is_default = c.kind in ("sink", "bt", "bus") and name == default
+            c.is_default = ((c.kind in ("sink", "bt", "bus") and name == default)
+                            or (c.kind in ("source", "vmic") and name == default_src))
             nodes[c.key] = c
             by_id[n["id"]] = c
 
@@ -184,12 +219,16 @@ class Model(GObject.Object):
             c.subtitle = "Connecting…" if c.connecting else "Not connected"
             nodes[key] = c
 
-        # buses still being created
+        # buses / virtual mics still being created
         for b in self.config["buses"]:
             key = f"bus:{b['id']}"
             if key not in nodes:
                 c = CNode(key, "bus", b["name"], "Starting…", b.get("icon") or "media-playlist-shuffle-symbolic")
                 nodes[key] = c
+        for b in self.config["vmics"]:
+            key = f"vmic:{b['id']}"
+            if key not in nodes:
+                nodes[key] = CNode(key, "vmic", b["name"], "Starting…", "audio-input-microphone-symbolic")
 
         # stream numbering when an app has several
         counts = {}
@@ -220,11 +259,11 @@ class Model(GObject.Object):
                 w.active = True
         wires = list(agg.values())
 
-        # configured bus routes not (yet) realised
-        for bid, dsts in self.config["bus_routes"].items():
+        # saved bus / mic routes not (yet) realised
+        for sk, dsts in self.config["routes"].items():
             for dk in dsts:
-                if (f"bus:{bid}", dk) not in agg and f"bus:{bid}" in nodes and dk in nodes:
-                    wires.append(Wire(f"bus:{bid}", dk, dashed=True))
+                if (sk, dk) not in agg and sk in nodes and dk in nodes:
+                    wires.append(Wire(sk, dk, dashed=True))
         # stream moves waiting on a Bluetooth connection
         now = time.time()
         for sid, (dk, add, t) in list(self.pending.items()):
@@ -265,15 +304,18 @@ class Model(GObject.Object):
         for b in self.config["buses"]:
             if not g.node_by_name(BUS_PREFIX + b["id"]) and self._try("bus:" + b["id"], 5):
                 g.create_null_sink(BUS_PREFIX + b["id"], b["name"])
+        for b in self.config["vmics"]:
+            if not g.node_by_name(VMIC_PREFIX + b["id"]) and self._try("vmic:" + b["id"], 5):
+                g.create_null_sink(VMIC_PREFIX + b["id"], b["name"], media_class="Audio/Source/Virtual")
         have = {(w.src, w.dst) for w in self.wires if not w.dashed}
-        for bid, dsts in self.config["bus_routes"].items():
-            src = self.nodes.get(f"bus:{bid}")
+        for sk, dsts in self.config["routes"].items():
+            src = self.nodes.get(sk)
             for dk in dsts:
                 dst = self.nodes.get(dk)
                 if not src or not dst or src.pw_id is None or dst.pw_id is None:
                     continue
                 if (src.key, dk) not in have and self._try(("route", src.key, dk)):
-                    g.link_nodes(src.pw_id, dst.pw_id, monitor=True)
+                    g.link_nodes(src.pw_id, dst.pw_id, monitor=src.kind == "bus")
         for sid, (dk, add, t) in list(self.pending.items()):
             dst = self.nodes.get(dk)
             if dst and dst.pw_id is not None:
@@ -304,7 +346,7 @@ class Model(GObject.Object):
             if k in seen or not k.startswith("bus:"):
                 continue
             seen.add(k)
-            todo.extend(self.config["bus_routes"].get(k[4:], []))
+            todo.extend(self.routes(k))
         return False
 
     # ------------------------------------------------------------ actions
@@ -312,11 +354,11 @@ class Model(GObject.Object):
         src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
         if not src or not dst or not src.has_out or not dst.has_in or src is dst:
             return
-        if src.kind == "bus":
+        if src.saved_routes:
             if self._bus_reaches(dst_key, src_key):
                 self.emit("message", "That would make a loop.")
                 return
-            routes = self.config["bus_routes"].setdefault(src.key[4:], [])
+            routes = self.config["routes"].setdefault(src.key, [])
             if dst_key not in routes:
                 routes.append(dst_key)
             self.save()
@@ -344,7 +386,9 @@ class Model(GObject.Object):
         current = self.wires_from(src.key)
         if any(w.dst == dst.key for w in current) and add:
             return
-        if add and current:
+        if (add and current) or dst.kind == "vmic":
+            # extra outputs, and anything into a virtual mic, are plain links:
+            # the app keeps playing where it was
             g.link_nodes(src.pw_id, dst.pw_id)
             return
         owned = self._owned_target(src)
@@ -359,8 +403,8 @@ class Model(GObject.Object):
         src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
         if not src or not dst:
             return
-        if src.kind == "bus":
-            routes = self.config["bus_routes"].get(src.key[4:], [])
+        if src.saved_routes:
+            routes = self.routes(src.key)
             if dst_key in routes:
                 routes.remove(dst_key)
                 self.save()
@@ -395,7 +439,7 @@ class Model(GObject.Object):
         src, old, new = (self.nodes.get(k) for k in (src_key, old_key, new_key))
         if not src or not old or not new or not new.has_in:
             return
-        if src.kind == "bus":
+        if src.saved_routes:
             if self._bus_reaches(new_key, src_key):
                 self.emit("message", "That would make a loop.")
                 return
@@ -403,6 +447,10 @@ class Model(GObject.Object):
             self.connect(src_key, new_key, add=True)
             return
         others = [w for w in self.wires_from(src_key) if w.dst != old_key]
+        if old.kind == "vmic" or new.kind == "vmic":
+            self.disconnect(src_key, old_key)
+            self.connect(src_key, new_key, add=True)
+            return
         if not others or new.pw_id is None:
             self.connect(src_key, new_key)
             return
@@ -430,8 +478,8 @@ class Model(GObject.Object):
                     for lid in w.link_ids:
                         self.g.unlink(lid)
             self.g.set_target(n.pw_id, SILENCE_NAME)
-        elif n.kind == "bus":
-            for dk in list(self.config["bus_routes"].get(key[4:], [])):
+        elif n.saved_routes:
+            for dk in list(self.routes(key)):
                 self.disconnect(key, dk)
 
     def to_default(self, key):
@@ -453,18 +501,32 @@ class Model(GObject.Object):
         self.rebuild()
         return f"bus:{bid}"
 
+    def add_vmic(self, name):
+        name = name.strip() or "Virtual mic"
+        base = _slug(name)
+        vid, i = base, 2
+        while self.virt_cfg(f"vmic:{vid}"):
+            vid, i = f"{base}-{i}", i + 1
+        self.config["vmics"].append({"id": vid, "name": name})
+        self.save()
+        self._attempts.pop("vmic:" + vid, None)
+        self.rebuild()
+        return f"vmic:{vid}"
+
     def rename_bus(self, key, name):
-        b = self.bus_cfg(key[4:])
+        b = self.virt_cfg(key)
         if b and name.strip():
             b["name"] = name.strip()
             self.save()
             self.rebuild()
 
     def delete_bus(self, key):
-        bid = key[4:]
-        self.config["buses"] = [b for b in self.config["buses"] if b["id"] != bid]
-        self.config["bus_routes"].pop(bid, None)
-        for dsts in self.config["bus_routes"].values():
+        """Delete a bus or virtual mic."""
+        kind, _, vid = key.partition(":")
+        lst = "buses" if kind == "bus" else "vmics"
+        self.config[lst] = [b for b in self.config[lst] if b["id"] != vid]
+        self.config["routes"].pop(key, None)
+        for dsts in self.config["routes"].values():
             if key in dsts:
                 dsts.remove(key)
         self.config["positions"].pop(key, None)
@@ -475,6 +537,7 @@ class Model(GObject.Object):
         self.rebuild()
 
     def make_default(self, key):
+        """Default output for outputs; default microphone for mics."""
         n = self.nodes.get(key)
         if n and n.pw_id is not None:
             self.g.set_default(n.pw_id)
