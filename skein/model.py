@@ -9,6 +9,7 @@ import time
 
 from gi.repository import GLib, GObject
 
+from . import eq as eqmod
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
@@ -17,6 +18,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 DEFAULT_CONFIG = {
     "buses": [{"id": "bluetooth", "name": "Bluetooth", "icon": "bluetooth-active-symbolic"}],
     "vmics": [],
+    "eqs": [],                # [{id, name, gains[10]}]
     "routes": {},             # wired source/bus key -> [destination keys]
     "positions": {},
     "view": None,
@@ -26,7 +28,8 @@ DEFAULT_CONFIG = {
 class CNode:
     def __init__(self, key, kind, title, subtitle="", icon=None):
         self.key = key
-        self.kind = kind          # stream | source | bus | sink | bt | vmic | recorder
+        self.kind = kind          # stream | source | bus | eq | sink | bt | vmic | recorder
+        self.out_id = None        # eq: the node whose outputs carry the processed sound
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
@@ -43,16 +46,20 @@ class CNode:
 
     @property
     def has_in(self):
-        return self.kind in ("bus", "sink", "bt", "vmic", "recorder")
+        return self.kind in ("bus", "eq", "sink", "bt", "vmic", "recorder")
 
     @property
     def has_out(self):
-        return self.kind in ("stream", "source", "bus", "vmic")
+        return self.kind in ("stream", "source", "bus", "eq", "vmic")
 
     @property
     def saved_routes(self):
-        """Buses and mics: Skein owns their wiring and keeps it in config."""
-        return self.kind in ("bus", "source")
+        """Buses, EQs and mics: Skein owns their wiring and keeps it in config."""
+        return self.kind in ("bus", "eq", "source")
+
+    @property
+    def meter_id(self):
+        return self.out_id if self.kind == "eq" else self.pw_id
 
 
 class Wire:
@@ -79,11 +86,13 @@ class Model(GObject.Object):
         self.g = graph
         self.bt = bluez
         self.tabs = tabs
+        self.meters = None        # set by the app (Meters)
         self.config = self._load()
         self.nodes = {}
         self.wires = []
         self.pending = {}         # stream pw id -> (dst_key, add, t)
         self._attempts = {}       # key -> last attempt time
+        self._eq_setter = eqmod.GainSetter()
         self._enforce_id = 0
         self._save_id = 0
         graph.connect("changed", lambda *_: self.rebuild())
@@ -129,7 +138,7 @@ class Model(GObject.Object):
     def virt_cfg(self, key):
         """Config entry for a bus:… or vmic:… key."""
         kind, _, vid = key.partition(":")
-        for b in self.config.get({"bus": "buses", "vmic": "vmics"}.get(kind, ""), []):
+        for b in self.config.get({"bus": "buses", "vmic": "vmics", "eq": "eqs"}.get(kind, ""), []):
             if b["id"] == vid:
                 return b
         return None
@@ -151,12 +160,18 @@ class Model(GObject.Object):
                 (n["id"], P(n)) for n in g.nodes()
                 if P(n).get("media.class") == "Stream/Output/Audio" and self.tabs.is_browser(P(n))])
 
+        eq_outs = {}
         for n in g.nodes():
             p = P(n)
             mc = p.get("media.class", "")
             name = p.get("node.name", "")
             state = (n.get("info") or {}).get("state")
             c = None
+            if name.startswith(eqmod.PREFIX) and name.endswith(".out"):
+                eq_outs[name[len(eqmod.PREFIX):-4]] = n
+                continue
+            if name.startswith("skein.meter."):
+                continue
             if mc == "Stream/Output/Audio":
                 app = p.get("application.name") or p.get("node.description") or name
                 c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
@@ -190,7 +205,13 @@ class Model(GObject.Object):
             elif mc == "Audio/Sink":
                 if name == SILENCE_NAME:
                     continue
-                if name.startswith(BUS_PREFIX):
+                if name.startswith(eqmod.PREFIX):
+                    eid = name[len(eqmod.PREFIX):]
+                    cfg = self.virt_cfg(f"eq:{eid}") or {}
+                    c = CNode(f"eq:{eid}", "eq", cfg.get("name") or p.get("node.description", eid),
+                              "Equalizer", "multimedia-equalizer-symbolic")
+                    c.gains = list(cfg.get("gains") or [0] * 10)
+                elif name.startswith(BUS_PREFIX):
                     bid = name[len(BUS_PREFIX):]
                     cfg = self.bus_cfg(bid) or {}
                     c = CNode(f"bus:{bid}", "bus", cfg.get("name") or p.get("node.description", bid),
@@ -247,6 +268,17 @@ class Model(GObject.Object):
             key = f"vmic:{b['id']}"
             if key not in nodes:
                 nodes[key] = CNode(key, "vmic", b["name"], "Starting…", "audio-input-microphone-symbolic")
+        for b in self.config["eqs"]:
+            key = f"eq:{b['id']}"
+            if key not in nodes:
+                c = nodes[key] = CNode(key, "eq", b["name"], "Starting…", "multimedia-equalizer-symbolic")
+                c.gains = list(b.get("gains") or [0] * 10)
+            out = eq_outs.get(b["id"])
+            if out and nodes[key].pw_id is not None:
+                nodes[key].out_id = out["id"]
+                by_id[out["id"]] = nodes[key]
+                if (out.get("info") or {}).get("state") == "running":
+                    nodes[key].active = True
 
         # stream numbering when an app has several
         counts = {}
@@ -269,6 +301,8 @@ class Model(GObject.Object):
                 continue
             if a.kind == "vmic" and b.kind != "recorder":
                 continue
+            if a.kind == "eq" and info.get("output-node-id") != a.out_id:
+                continue   # links out of the EQ's input side (monitor) aren't wires
             if a.kind == "bus":
                 port = ports.get(info.get("output-port-id"))
                 if port and not P(port).get("port.monitor"):
@@ -301,6 +335,9 @@ class Model(GObject.Object):
                 wires.append(Wire(sk, dk, dashed=True))
 
         self.nodes, self.wires = nodes, wires
+        if self.meters:
+            self.meters.sync({n.meter_id for n in nodes.values()
+                              if n.meter_id is not None and n.kind != "recorder"})
         self.emit("changed")
         self._schedule_enforce()
 
@@ -326,6 +363,9 @@ class Model(GObject.Object):
         for b in self.config["buses"]:
             if not g.node_by_name(BUS_PREFIX + b["id"]) and self._try("bus:" + b["id"], 5):
                 g.create_null_sink(BUS_PREFIX + b["id"], b["name"])
+        for b in self.config["eqs"]:
+            if not g.node_by_name(eqmod.PREFIX + b["id"]) and self._try("eq:" + b["id"], 8):
+                eqmod.spawn(b["id"], b["name"], b.get("gains") or [0] * 10)
         for b in self.config["vmics"]:
             if not g.node_by_name(VMIC_PREFIX + b["id"]) and self._try("vmic:" + b["id"], 5):
                 g.create_null_sink(VMIC_PREFIX + b["id"], b["name"], media_class="Audio/Source/Virtual")
@@ -336,8 +376,11 @@ class Model(GObject.Object):
                 dst = self.nodes.get(dk)
                 if not src or not dst or src.pw_id is None or dst.pw_id is None:
                     continue
+                out_id = src.out_id if src.kind == "eq" else src.pw_id
+                if out_id is None:
+                    continue
                 if (src.key, dk) not in have and self._try(("route", src.key, dk)):
-                    g.link_nodes(src.pw_id, dst.pw_id, monitor=src.kind == "bus")
+                    g.link_nodes(out_id, dst.pw_id, monitor=src.kind == "bus")
         for sid, (dk, add, t) in list(self.pending.items()):
             dst = self.nodes.get(dk)
             if dst and dst.pw_id is not None:
@@ -365,7 +408,7 @@ class Model(GObject.Object):
             k = todo.pop()
             if k == goal_key:
                 return True
-            if k in seen or not k.startswith("bus:"):
+            if k in seen or not k.startswith(("bus:", "eq:")):
                 continue
             seen.add(k)
             todo.extend(self.routes(k))
@@ -555,6 +598,37 @@ class Model(GObject.Object):
         self.rebuild()
         return f"vmic:{vid}"
 
+    def add_eq(self, name):
+        name = name.strip() or "Equalizer"
+        base = _slug(name)
+        eid, i = base, 2
+        while self.virt_cfg(f"eq:{eid}"):
+            eid, i = f"{base}-{i}", i + 1
+        self.config["eqs"].append({"id": eid, "name": name, "gains": [0] * 10})
+        self.save()
+        self._attempts.pop("eq:" + eid, None)
+        self.rebuild()
+        return f"eq:{eid}"
+
+    def set_eq_gain(self, key, band, gain, live=True):
+        b = self.virt_cfg(key)
+        n = self.nodes.get(key)
+        if not b:
+            return
+        gain = max(-eqmod.MAX_DB, min(eqmod.MAX_DB, round(gain * 2) / 2))
+        gains = b.setdefault("gains", [0] * 10)
+        gains[band] = gain
+        if n:
+            n.gains = list(gains)
+            if n.pw_id is not None:
+                self._eq_setter.set(n.pw_id, band, gain)
+        self.save()
+        self.emit("changed")
+
+    def set_eq_preset(self, key, gains):
+        for i, g in enumerate(gains):
+            self.set_eq_gain(key, i, g)
+
     def rename_bus(self, key, name):
         b = self.virt_cfg(key)
         if b and name.strip():
@@ -565,7 +639,21 @@ class Model(GObject.Object):
     def delete_bus(self, key):
         """Delete a bus or virtual mic."""
         kind, _, vid = key.partition(":")
-        lst = "buses" if kind == "bus" else "vmics"
+        lst = {"bus": "buses", "vmic": "vmics", "eq": "eqs"}[kind]
+        # apps playing into it follow its first output, so deleting a bus or EQ
+        # never sends their sound somewhere unexpected (like the default speaker)
+        if kind in ("bus", "eq"):
+            outs = [d for d in self.routes(key) if self.nodes.get(d) and self.nodes[d].pw_id is not None]
+            for w in list(self.wires_to(key)):
+                src = self.nodes.get(w.src)
+                if not src or src.kind != "stream" or src.pw_id is None:
+                    continue
+                if outs:
+                    self._connect_stream(src, self.nodes[outs[0]], add=False)
+                else:
+                    self.g.set_target(src.pw_id, SILENCE_NAME)
+        if kind == "eq":
+            self.g.call_later(lambda: (time.sleep(0.3), eqmod.kill(vid)))
         self.config[lst] = [b for b in self.config[lst] if b["id"] != vid]
         self.config["routes"].pop(key, None)
         for dsts in self.config["routes"].values():
@@ -574,7 +662,7 @@ class Model(GObject.Object):
         self.config["positions"].pop(key, None)
         self.save()
         n = self.nodes.get(key)
-        if n and n.pw_id is not None:
+        if n and n.pw_id is not None and kind != "eq":
             self.g.destroy(n.pw_id)
         self.rebuild()
 

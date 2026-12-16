@@ -22,6 +22,20 @@ wire a mic, an app or a bus into one. Mic wiring is saved like bus wiring.
 Apps that are recording (calls, OBS…) appear on the far right, wired from
 the mic they listen to; drag a different mic onto one to switch it.
 
+## Equalizers and level bars
+
+**Add → Equalizer** (Shift+E) adds a bus with a 10-band EQ (31 Hz–16 kHz,
+±12 dB): wire apps in, wire it to outputs, drag the bars. Right-click for
+presets; double-click a bar to zero it. Each EQ is a small `pipewire -c`
+filter-chain process (config in `~/.config/skein/eq-<id>.conf`) that keeps
+running when Skein is closed. Deleting a bus or EQ moves the apps that were
+playing into it to its first output.
+
+Every block has a thin live level bar. Meters are passive capture streams
+that only run while the window is visible; they never wake a device or open
+a mic. They use GNOME's sound-panel app id so GNOME's "recording" indicator
+ignores them, just as it ignores its own level meters.
+
 ## Browser tabs by name (Brave/Chrome/Chromium)
 
 Chromium browsers give every playing tab its own audio stream but call them

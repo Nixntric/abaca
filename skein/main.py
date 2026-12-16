@@ -10,9 +10,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 from .bluez import Bluez  # noqa: E402
+from .eq import PRESETS as EQ_PRESETS  # noqa: E402
 from .canvas import Canvas  # noqa: E402
 from .model import Model  # noqa: E402
 from .pwgraph import PwGraph  # noqa: E402
+from .meters import Meters  # noqa: E402
 from .tabs import TabTracker  # noqa: E402
 
 APP_ID = os.environ.get("SKEIN_APP_ID", "io.github.nixntric.Skein")  # override for testing
@@ -30,6 +32,15 @@ HELP = """<b>Wires</b>
 A bus is a junction: wire apps into it, then wire it to one or more outputs. \
 Plain drags from a bus add outputs instead of replacing them. Skein remembers \
 bus wiring and puts it back when a device reconnects.
+
+<b>Equalizers</b>
+Add → Equalizer (Shift+E) makes a bus with a 10-band EQ. Wire apps into it \
+and wire it to outputs, then drag the bars up or down (±12 dB). Right-click \
+it for presets. Double-click a bar to reset it.
+
+<b>Level bars</b>
+The thin bar under each block's subtitle shows the sound passing through it \
+right now. Meters only watch, they never switch a device or mic on.
 
 <b>Mics and virtual mics</b>
 Your microphones are the red nodes on the left. A virtual mic (Add → Virtual \
@@ -68,6 +79,7 @@ class Window(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         addm = Gio.Menu()
         addm.append("Bus  (Shift+A)", "win.add-bus")
+        addm.append("Equalizer  (Shift+E)", "win.add-eq")
         addm.append("Virtual mic  (Shift+M)", "win.add-vmic")
         add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add a bus or virtual mic")
         add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add"))
@@ -90,6 +102,7 @@ class Window(Adw.ApplicationWindow):
         for name, cb in (("arrange", lambda *_: self.canvas.auto_arrange()),
                          ("add-bus", lambda *_: self.add_bus_dialog()),
                          ("add-vmic", lambda *_: self.add_vmic_dialog()),
+                         ("add-eq", lambda *_: self.add_eq_dialog()),
                          ("help", lambda *_: self.show_help())):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -100,6 +113,9 @@ class Window(Adw.ApplicationWindow):
         self.add_controller(keys)
 
         self.connect("close-request", self._on_close)
+        # meters only run while the window is on screen
+        self.connect("map", lambda *_: (app.model.meters.set_enabled(True), app.model.rebuild()))
+        self.connect("unmap", lambda *_: app.model.meters.set_enabled(False))
         self._popover = None
         if not m.config.get("view"):
             GLib.timeout_add(600, lambda: (self.canvas.frame_all(), False)[1])
@@ -118,6 +134,9 @@ class Window(Adw.ApplicationWindow):
         if name in ("A", "a") and shift:
             self.add_bus_dialog()
             return True
+        if name in ("E", "e") and shift:
+            self.add_eq_dialog()
+            return True
         if name in ("M", "m") and shift:
             self.add_vmic_dialog()
             return True
@@ -126,7 +145,7 @@ class Window(Adw.ApplicationWindow):
             return True
         if name in ("Delete", "x", "BackSpace") and self.canvas.selected:
             n = self.app.model.nodes.get(self.canvas.selected)
-            if n and n.kind in ("bus", "vmic"):
+            if n and n.kind in ("bus", "vmic", "eq"):
                 self.app.model.delete_bus(n.key)
                 return True
         return False
@@ -156,6 +175,11 @@ class Window(Adw.ApplicationWindow):
             self.toast(f"“{name.strip() or 'Virtual mic'}” now shows up as a microphone in other apps")
         self._entry_dialog("New virtual mic", "Skein Mic", "Add", made)
 
+    def add_eq_dialog(self):
+        def made(name):
+            self.canvas.selected = self.app.model.add_eq(name)
+        self._entry_dialog("New equalizer", "Equalizer", "Add", made)
+
     def show_help(self):
         d = Adw.AlertDialog(heading="Using Skein", body=HELP, body_use_markup=True)
         d.add_response("ok", "Got it")
@@ -167,6 +191,7 @@ class Window(Adw.ApplicationWindow):
         items = []
         if kind == "canvas":
             items = [("Add bus…", self.add_bus_dialog),
+                     ("Add equalizer…", self.add_eq_dialog),
                      ("Add virtual mic…", self.add_vmic_dialog),
                      ("Frame all", self.canvas.frame_all),
                      ("Tidy layout", self.canvas.auto_arrange)]
@@ -185,6 +210,13 @@ class Window(Adw.ApplicationWindow):
                             "Rename bus", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                          ("Unplug outputs", lambda: m.silence(n.key)),
                          ("Delete bus", lambda: m.delete_bus(n.key))]
+            elif n.kind == "eq":
+                items = [(f"Preset: {name}", (lambda g=g: m.set_eq_preset(n.key, g)))
+                         for name, g in EQ_PRESETS.items()]
+                items += [("Rename…", lambda: self._entry_dialog(
+                              "Rename equalizer", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
+                          ("Unplug outputs", lambda: m.silence(n.key)),
+                          ("Delete equalizer", lambda: m.delete_bus(n.key))]
             elif n.kind == "source":
                 items = [("Make default microphone", lambda: m.make_default(n.key)),
                          ("Unplug all", lambda: m.silence(n.key))]
@@ -241,6 +273,7 @@ class App(Adw.Application):
         self.bluez = Bluez()
         self.tabs = TabTracker()
         self.model = Model(self.graph, self.bluez, self.tabs)
+        self.model.meters = Meters(self.graph)
         self.graph.start()
 
         q = Gio.SimpleAction.new("quit", None)
@@ -252,6 +285,11 @@ class App(Adw.Application):
         self.add_action(a)
         # keep running when the window is closed, so bus routes are maintained
         self.hold()
+
+    def do_shutdown(self):
+        if self.model and self.model.meters:
+            self.model.meters.stop_all()
+        Adw.Application.do_shutdown(self)
 
     def _autostart(self, action, value):
         on = value.get_boolean()

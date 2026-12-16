@@ -5,13 +5,22 @@ import time
 
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango
 
+from .eq import LABELS as EQ_LABELS, MAX_DB as EQ_MAX
+
 W = 224          # node width (world units)
 HEAD = 30        # header height
 H = 98           # node height
 SOCK_DY = HEAD + 19
 SOCK_R = 7
 SLIDER = (10, HEAD + 36, W - 20, 22)
-COLS = {"stream": 40, "source": 40, "bus": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
+METER = (10, HEAD + 27, W - 20, 4)
+EQ_H = 118       # extra height of an equalizer block
+EQ_AREA = (10, H - 4, W - 20, 92)   # band sliders (x, y, w, h) inside the block
+
+
+def node_h(n):
+    return H + (EQ_H if n.kind == "eq" else 0)
+COLS = {"stream": 40, "source": 40, "bus": 400, "eq": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
 
 HEADER_COL = {
     "stream": (0.16, 0.42, 0.37),
@@ -21,6 +30,7 @@ HEADER_COL = {
     "source": (0.55, 0.22, 0.32),
     "vmic": (0.27, 0.45, 0.20),
     "recorder": (0.42, 0.36, 0.14),
+    "eq": (0.13, 0.40, 0.52),
 }
 SOCKET_COL = (0.78, 0.78, 0.16)
 SELECT_COL = (1.0, 0.63, 0.16)
@@ -217,6 +227,8 @@ class Canvas(Gtk.Widget):
         self._icons = {}
         self._tick = None
         self._phase = 0.0
+        self._meter_disp = {}        # node key -> smoothed level shown
+        self._meter_t = time.monotonic()
 
         model.connect("changed", lambda *_: self.queue_draw())
 
@@ -276,10 +288,10 @@ class Canvas(Gtk.Widget):
             return p
         # find a free spot in the node's column
         x = COLS[n.kind]
-        y = {"bus": 150, "source": 330}.get(n.kind, 40)
-        others = [self.pos(o) for o in self.m.nodes.values()
+        y = {"bus": 150, "eq": 150, "source": 330}.get(n.kind, 40)
+        others = [(*self.pos(o), node_h(o)) for o in self.m.nodes.values()
                   if o is not n and (self.pos_key(o) in self.m.config["positions"] or self.pos_key(o) in self.auto_pos)]
-        while any(abs(ox - x) < W and abs(oy - y) < H + 16 for ox, oy in others):
+        while any(abs(ox - x) < W and oy - node_h(n) - 16 < y < oy + oh + 16 for ox, oy, oh in others):
             y += 24
         self._fresh.append((x, y))
         if n.kind in ("stream", "recorder"):
@@ -295,7 +307,7 @@ class Canvas(Gtk.Widget):
             self.pos(n)
 
     def ordered_nodes(self):
-        order = {"stream": 0, "source": 1, "bus": 2, "sink": 3, "bt": 4, "vmic": 5, "recorder": 6}
+        order = {"stream": 0, "source": 1, "bus": 2, "eq": 2, "sink": 3, "bt": 4, "vmic": 5, "recorder": 6}
         return sorted(self.m.nodes.values(), key=lambda n: (order[n.kind], n.pw_id is None, n.pw_id or 0, n.key))
 
     def sock(self, n, side):
@@ -305,7 +317,7 @@ class Canvas(Gtk.Widget):
     def node_at(self, wx, wy, pad=0):
         for n in reversed(self.ordered_nodes()):
             x, y = self.pos(n)
-            if x - pad <= wx <= x + W + pad and y - pad <= wy <= y + H + pad:
+            if x - pad <= wx <= x + W + pad and y - pad <= wy <= y + node_h(n) + pad:
                 return n
         return None
 
@@ -346,13 +358,22 @@ class Canvas(Gtk.Widget):
         x0 = min(p[0] for p in ps) - 40
         y0 = min(p[1] for p in ps) - 40
         x1 = max(p[0] for p in ps) + W + 40
-        y1 = max(p[1] for p in ps) + H + 40
+        y1 = max(self.pos(n)[1] + node_h(n) for n in ns) + 40
         vw, vh = max(self.get_width(), 200), max(self.get_height(), 200)
         self.zoom = max(0.35, min(1.4, vw / (x1 - x0), vh / (y1 - y0)))
         self.ox = (vw - (x1 - x0) * self.zoom) / 2 - x0 * self.zoom
         self.oy = (vh - (y1 - y0) * self.zoom) / 2 - y0 * self.zoom
         self._save_view()
         self.queue_draw()
+
+    def _reframe_if_hidden(self, fresh):
+        vw, vh = self.get_width(), self.get_height()
+        still = [p for p in fresh if any(list(self.pos(n)) == list(p) for n in self.m.nodes.values())]
+        off = any(not (0 <= sx and sx + W * self.zoom <= vw and 0 <= sy and sy + H * self.zoom <= vh)
+                  for sx, sy in (self.to_screen(x, y) for x, y in still))
+        if off and not self.drag and vw > 1:
+            self.frame_all()
+        return False
 
     def auto_arrange(self):
         self.m.config["positions"].clear()
@@ -373,6 +394,12 @@ class Canvas(Gtk.Widget):
         if n_press == 2:
             wx, wy = self.to_world(x, y)
             n = self.node_at(wx, wy)
+            if n and n.kind == "eq":
+                nx, ny = self.pos(n)
+                band = self._eq_band_at(n, wx - nx, wy - ny)
+                if band is not None:
+                    self.m.set_eq_gain(n.key, band, 0)
+                    return
             if n and n.kind == "bt" and not n.connected:
                 self.m.bt_toggle(n.key)
 
@@ -410,6 +437,11 @@ class Canvas(Gtk.Widget):
             if n.volume is not None and W - 34 <= lx <= W - 4 and ly <= HEAD:
                 self.drag = {"mode": "mute", "node": n}
                 return
+            band = self._eq_band_at(n, lx, ly)
+            if band is not None:
+                self.drag = {"mode": "eq", "node": n, "band": band}
+                self._set_band_from(n, band, ly)
+                return
             self.drag = {"mode": "move", "node": n, "start": (nx, ny)}
             self.queue_draw()
             return
@@ -419,6 +451,19 @@ class Canvas(Gtk.Widget):
         else:
             self._start_pan(x, y)
         self.queue_draw()
+
+    def _eq_band_at(self, n, lx, ly):
+        if n.kind != "eq":
+            return None
+        ex, ey, ew, eh = EQ_AREA
+        if not (ex <= lx <= ex + ew and ey <= ly <= ey + eh + 14):
+            return None
+        return max(0, min(9, int((lx - ex) / (ew / 10))))
+
+    def _set_band_from(self, n, band, ly):
+        ex, ey, ew, eh = EQ_AREA
+        frac = 1 - (ly - ey) / eh           # 1 = top (+12), 0 = bottom (-12)
+        self.m.set_eq_gain(n.key, band, (max(0.0, min(1.0, frac)) * 2 - 1) * EQ_MAX)
 
     def _set_vol_from(self, n, lx):
         sx, _, sw, _ = SLIDER
@@ -440,6 +485,9 @@ class Canvas(Gtk.Widget):
         elif d["mode"] == "volume":
             nx, _ = self.pos(d["node"])
             self._set_vol_from(d["node"], wx - nx)
+        elif d["mode"] == "eq":
+            _, ny = self.pos(d["node"])
+            self._set_band_from(d["node"], d["band"], wy - ny)
         elif d["mode"] == "pan":
             self._pan_update(g, dx, dy)
         elif d["mode"] == "cut":
@@ -594,7 +642,8 @@ class Canvas(Gtk.Widget):
         self._zoom_at(cx, cy, (self._z0 * scale) / self.zoom)
 
     def _on_tick(self, widget, clock):
-        if any(w.active for w in self.m.wires) or any(n.connecting for n in self.m.nodes.values()):
+        if (any(w.active for w in self.m.wires) or any(n.connecting for n in self.m.nodes.values())
+                or any(v > 0.001 for v in self._meter_disp.values())):
             self._phase = (clock.get_frame_time() / 1e6)
             self.queue_draw()
         return True
@@ -625,12 +674,12 @@ class Canvas(Gtk.Widget):
     def do_snapshot(self, snap):
         vw, vh = self.get_width(), self.get_height()
         self.layout()
+        now = time.monotonic()
+        self._meter_dt, self._meter_t = min(0.2, now - self._meter_t), now
         if self._fresh:
             fresh, self._fresh = self._fresh, []
-            off = any(not (0 <= sx and sx + W * self.zoom <= vw and 0 <= sy and sy + H * self.zoom <= vh)
-                      for sx, sy in (self.to_screen(x, y) for x, y in fresh))
-            if off and not self.drag and vw > 1:
-                GLib.idle_add(lambda: (self.frame_all(), False)[1])
+            # wait a moment: short-lived streams (a quick recording) shouldn't yank the view
+            GLib.timeout_add(1500, self._reframe_if_hidden, fresh)
         snap.push_clip(Graphene.Rect().init(0, 0, vw, vh))
         cr = Pen(snap, self)
         self._draw_bg(cr, vw, vh)
@@ -735,11 +784,12 @@ class Canvas(Gtk.Widget):
         target = drag and drag.get("mode") == "wire" and drag.get("target") is n
 
         # shadow
-        _rrect(cr, x + 2, y + 4, W, H, 7)
+        NH = node_h(n)
+        _rrect(cr, x + 2, y + 4, W, NH, 7)
         cr.set_source_rgba(0, 0, 0, 0.35)
         cr.fill()
         # body
-        _rrect(cr, x, y, W, H, 7)
+        _rrect(cr, x, y, W, NH, 7)
         cr.set_source_rgba(0.19, 0.19, 0.19, 0.6 if dim else 0.97)
         cr.fill()
         # header
@@ -747,7 +797,7 @@ class Canvas(Gtk.Widget):
         _rgb(cr, HEADER_COL[n.kind], 0.45 if dim else 1)
         cr.fill()
         # outline
-        _rrect(cr, x, y, W, H, 7)
+        _rrect(cr, x, y, W, NH, 7)
         if sel or target:
             _rgb(cr, SELECT_COL)
             cr.set_line_width(2)
@@ -807,6 +857,10 @@ class Canvas(Gtk.Widget):
         cr.set_source_rgba(1, 1, 1, 0.5 if dim else 0.9)
         cr.show_layout(lay)
 
+        self._draw_meter(cr, n, x, y, dim)
+        if n.kind == "eq":
+            self._draw_eq(cr, n, x, y, dim)
+
         # sockets
         for side, ok in (("in", n.has_in), ("out", n.has_out)):
             if not ok:
@@ -819,6 +873,74 @@ class Canvas(Gtk.Widget):
             cr.set_source_rgb(0.08, 0.08, 0.08)
             cr.set_line_width(1.4)
             cr.stroke()
+
+    def _draw_meter(self, cr, n, x, y, dim):
+        meters = self.m.meters
+        if n.kind == "recorder" or not meters or not meters.enabled or n.meter_id is None:
+            return
+        target = meters.level(n.meter_id)
+        shown = self._meter_disp.get(n.key, 0.0)
+        # fast attack, ~1.2 s fall from full scale
+        shown = target if target >= shown else max(target, shown - self._meter_dt / 1.2)
+        self._meter_disp[n.key] = shown
+        mx, my, mw, mh = METER
+        _rrect(cr, x + mx, y + my, mw, mh, 2)
+        cr.set_source_rgba(0, 0, 0, 0.35)
+        cr.fill()
+        if shown <= 0.002:
+            return
+        # green to -12 dB, amber to -3 dB, red above
+        for lo, hi, col in ((0.0, 0.8, (0.35, 0.78, 0.35)), (0.8, 0.95, (0.90, 0.75, 0.20)),
+                            (0.95, 1.0, (0.92, 0.30, 0.25))):
+            if shown <= lo:
+                break
+            seg = min(shown, hi) - lo
+            cr.rectangle(x + mx + mw * lo, y + my, mw * seg, mh)
+            _rgb(cr, col, 0.5 if dim else 0.95)
+            cr.fill()
+
+    def _draw_eq(self, cr, n, x, y, dim):
+        ex, ey, ew, eh = EQ_AREA
+        ex, ey = x + ex, y + ey
+        _rrect(cr, ex - 2, ey - 4, ew + 4, eh + 22, 5)
+        cr.set_source_rgba(0, 0, 0, 0.25)
+        cr.fill()
+        mid = ey + eh / 2
+        cr.set_source_rgba(1, 1, 1, 0.18)
+        cr.set_line_width(1)
+        cr.move_to(ex, mid)
+        cr.line_to(ex + ew, mid)
+        cr.stroke()
+        bw = ew / 10
+        gains = getattr(n, "gains", [0] * 10)
+        pts = []
+        for i, g in enumerate(gains):
+            cx = ex + bw * i + bw / 2
+            gy = mid - (g / EQ_MAX) * (eh / 2)
+            cr.rectangle(cx - bw * 0.3, min(mid, gy), bw * 0.6, max(1.0, abs(gy - mid)))
+            _rgb(cr, (0.38, 0.70, 0.82) if g >= 0 else (0.30, 0.50, 0.70), 0.45 if dim else 0.9)
+            cr.fill()
+            cr.arc(cx, gy, 3.2, 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, 0.5 if dim else 0.95)
+            cr.fill()
+            pts.append((cx, gy))
+            lay = self._layout(cr, EQ_LABELS[i], 8.5)
+            _, lr = lay.get_pixel_extents()
+            cr.move_to(cx - lr.width / 2, ey + eh + 3)
+            cr.set_source_rgba(1, 1, 1, 0.55)
+            cr.show_layout(lay)
+        # a smooth curve through the band points
+        cr.move_to(*pts[0])
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            cr.curve_to((x0 + x1) / 2, y0, (x0 + x1) / 2, y1, x1, y1)
+        cr.set_source_rgba(1, 1, 1, 0.35)
+        cr.set_line_width(1.3)
+        cr.stroke()
+        for lbl, yy in (("+12", ey), ("-12", ey + eh - 9)):
+            lay = self._layout(cr, lbl, 7.5)
+            cr.move_to(ex + ew - 18, yy)
+            cr.set_source_rgba(1, 1, 1, 0.3)
+            cr.show_layout(lay)
 
     def _draw_speaker(self, cr, x, y, muted):
         cr.save()
