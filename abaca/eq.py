@@ -14,6 +14,7 @@ PREFIX = "abaca.eq."
 FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
 MAX_DB = 12.0
+BOOST_MAX_DB = 24.0      # volume booster range: 0 .. +24 dB (x16)
 PRESETS = {
     "Flat": [0] * 10,
     "Bass boost": [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
@@ -37,9 +38,21 @@ def _q(s):
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def write_conf(eq_id, name, gains):
+def boost_mult(db):
+    return 10 ** (float(db) / 20)
+
+
+def write_conf(eq_id, name, gains, boost=False):
     nodes, links = [], []
-    for i, (f, g) in enumerate(zip(FREQS, gains)):
+    if boost:
+        # one flat gain stage; "boost:Mult" is changed live
+        # two flat gain stages ("linear" caps Mult at 10, i.e. +20 dB each); changed live
+        m = boost_mult(gains[0] if gains else 0) ** 0.5
+        for st in ("boost", "boost2"):
+            nodes.append(f'          {{ type = builtin name = {st} label = linear '
+                         f'control = {{ "Mult" = {m:.4f} "Add" = 0.0 }} }}')
+        links.append('          { output = "boost:Out" input = "boost2:In" }')
+    for i, (f, g) in enumerate(zip(FREQS, [] if boost else gains)):
         label = "bq_lowshelf" if i == 0 else "bq_highshelf" if i == len(FREQS) - 1 else "bq_peaking"
         q = 0.7 if label != "bq_peaking" else 1.4
         nodes.append(f'          {{ type = builtin name = b{i} label = {label} '
@@ -77,7 +90,7 @@ context.modules = [
         media.class = Audio/Sink
         priority.session = 0
         priority.driver = 0
-        device.icon-name = "multimedia-equalizer"
+        device.icon-name = "{'audio-volume-high' if boost else 'multimedia-equalizer'}"
       }}
       playback.props = {{
         node.name = "{PREFIX}{eq_id}.out"
@@ -98,8 +111,8 @@ context.modules = [
     return p
 
 
-def spawn(eq_id, name, gains):
-    p = write_conf(eq_id, name, gains)
+def spawn(eq_id, name, gains, boost=False):
+    p = write_conf(eq_id, name, gains, boost)
     # own session: keeps running if Abaca quits, like the other buses
     subprocess.Popen(["pipewire", "-c", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      stdin=subprocess.DEVNULL, start_new_session=True)
@@ -138,6 +151,7 @@ class GainSetter:
                     self._busy = False
                     return
             for nid, bands in pend.items():
-                params = " ".join(f'"b{b}:Gain" {float(g):.2f}' for b, g in sorted(bands.items()))
+                params = " ".join(f'"boost:Mult" {boost_mult(g) ** 0.5:.4f} "boost2:Mult" {boost_mult(g) ** 0.5:.4f}' if b == "boost" else f'"b{b}:Gain" {float(g):.2f}'
+                                  for b, g in sorted(bands.items(), key=lambda kv: str(kv[0])))
                 subprocess.run(["pw-cli", "set-param", str(nid), "Props", f"{{ params = [ {params} ] }}"],
                                capture_output=True, timeout=5)

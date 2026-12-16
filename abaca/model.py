@@ -255,9 +255,12 @@ class Model(GObject.Object):
                 if name.startswith(eqmod.PREFIX):
                     eid = name[len(eqmod.PREFIX):]
                     cfg = self.virt_cfg(f"eq:{eid}") or {}
+                    boost = cfg.get("type") == "boost"
                     c = CNode(f"eq:{eid}", "eq", cfg.get("name") or p.get("node.description", eid),
-                              "Equalizer", "multimedia-equalizer-symbolic")
-                    c.gains = list(cfg.get("gains") or [0] * 10)
+                              "Volume booster" if boost else "Equalizer",
+                              "audio-volume-high-symbolic" if boost else "multimedia-equalizer-symbolic")
+                    c.boost = boost
+                    c.gains = list(cfg.get("gains") or [0] * (1 if boost else 10))
                 elif name.startswith(BUS_PREFIX):
                     bid = name[len(BUS_PREFIX):]
                     cfg = self.bus_cfg(bid) or {}
@@ -318,8 +321,11 @@ class Model(GObject.Object):
         for b in self.config["eqs"]:
             key = f"eq:{b['id']}"
             if key not in nodes:
-                c = nodes[key] = CNode(key, "eq", b["name"], "Starting…", "multimedia-equalizer-symbolic")
-                c.gains = list(b.get("gains") or [0] * 10)
+                boost = b.get("type") == "boost"
+                c = nodes[key] = CNode(key, "eq", b["name"], "Starting…",
+                                       "audio-volume-high-symbolic" if boost else "multimedia-equalizer-symbolic")
+                c.boost = boost
+                c.gains = list(b.get("gains") or [0] * (1 if boost else 10))
             out = eq_outs.get(b["id"])
             if out and nodes[key].pw_id is not None:
                 nodes[key].out_id = out["id"]
@@ -476,7 +482,8 @@ class Model(GObject.Object):
                 g.create_null_sink(BUS_PREFIX + b["id"], b["name"])
         for b in self.config["eqs"]:
             if not g.node_by_name(eqmod.PREFIX + b["id"]) and self._try("eq:" + b["id"], 8):
-                eqmod.spawn(b["id"], b["name"], b.get("gains") or [0] * 10)
+                boost = b.get("type") == "boost"
+                eqmod.spawn(b["id"], b["name"], b.get("gains") or [0] * (1 if boost else 10), boost)
         for b in self.config["vmics"]:
             if not g.node_by_name(VMIC_PREFIX + b["id"]) and self._try("vmic:" + b["id"], 5):
                 g.create_null_sink(VMIC_PREFIX + b["id"], b["name"], media_class="Audio/Source/Virtual")
@@ -1000,18 +1007,36 @@ class Model(GObject.Object):
         self.rebuild()
         return f"eq:{eid}"
 
+    def add_boost(self, name):
+        """A volume booster: an EQ-style filter bus with one flat gain stage (0..+24 dB)."""
+        name = name.strip() or "Booster"
+        base = _slug(name)
+        eid, i = base, 2
+        while self.virt_cfg(f"eq:{eid}"):
+            eid, i = f"{base}-{i}", i + 1
+        self.config["eqs"].append({"id": eid, "name": name, "type": "boost", "gains": [6.0]})
+        self.save()
+        self._attempts.pop("eq:" + eid, None)
+        self.rebuild()
+        return f"eq:{eid}"
+
     def set_eq_gain(self, key, band, gain, live=True):
         b = self.virt_cfg(key)
         n = self.nodes.get(key)
         if not b:
             return
-        gain = max(-eqmod.MAX_DB, min(eqmod.MAX_DB, round(gain * 2) / 2))
-        gains = b.setdefault("gains", [0] * 10)
+        boost = b.get("type") == "boost"
+        if boost:
+            band = 0
+            gain = max(0.0, min(eqmod.BOOST_MAX_DB, round(gain * 2) / 2))
+        else:
+            gain = max(-eqmod.MAX_DB, min(eqmod.MAX_DB, round(gain * 2) / 2))
+        gains = b.setdefault("gains", [0] * (1 if boost else 10))
         gains[band] = gain
         if n:
             n.gains = list(gains)
             if n.pw_id is not None:
-                self._eq_setter.set(n.pw_id, band, gain)
+                self._eq_setter.set(n.pw_id, "boost" if boost else band, gain)
         self.save()
         self.emit("changed")
 
@@ -1172,6 +1197,7 @@ _UNDOABLE = {
     "add_bus": lambda m, name: f"Add bus “{name.strip() or 'Bus'}”",
     "add_vmic": lambda m, name: f"Add virtual mic “{name.strip() or 'Virtual mic'}”",
     "add_eq": lambda m, name: f"Add equalizer “{name.strip() or 'Equalizer'}”",
+    "add_boost": lambda m, name: f"Add volume booster “{name.strip() or 'Booster'}”",
     "rename_bus": lambda m, k, name: f"Rename {m._t(k)} to “{name.strip()}”",
     "delete_bus": lambda m, k: f"{'Remove' if k.startswith('pin:') else 'Delete'} {m._t(k)}",
     "add_pin": lambda m, name, **kw: f"Add block for {name}",

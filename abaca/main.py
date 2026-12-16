@@ -39,6 +39,12 @@ Add → Equalizer (Shift+E) makes a bus with a 10-band EQ. Wire apps into it \
 and wire it to outputs, then drag the bars up or down (±12 dB). Right-click \
 it for presets. Double-click a bar to reset it.
 
+<b>Volume boosters</b>
+Add → Volume booster (Shift+B) makes a bus that turns sound up past 100%, \
+up to +24 dB. Wire a quiet app into it and wire it to an output, then drag \
+its Boost bar. Very loud boosts clip (distort) on loud parts; the bar turns \
+orange above +12 dB. Double-click the bar to reset it to 0 dB.
+
 <b>Level bars</b>
 The thin bar under each block's subtitle shows the sound passing through it \
 right now. Meters only watch, they never switch a device or mic on.
@@ -95,8 +101,9 @@ class Window(Adw.ApplicationWindow):
         addm.append("App or website  (Shift+S)", "win.add-pin")
         addm.append("Bus  (Shift+A)", "win.add-bus")
         addm.append("Equalizer  (Shift+E)", "win.add-eq")
+        addm.append("Volume booster  (Shift+B)", "win.add-boost")
         addm.append("Virtual mic  (Shift+M)", "win.add-vmic")
-        add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add an app, bus, equalizer or virtual mic")
+        add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add an app, bus, equalizer, volume booster or virtual mic")
         add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add"))
         header.pack_start(add)
         self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo (Ctrl+Z)")
@@ -133,6 +140,7 @@ class Window(Adw.ApplicationWindow):
                          ("add-pin", lambda *_: self.add_pin_dialog()),
                          ("add-vmic", lambda *_: self.add_vmic_dialog()),
                          ("add-eq", lambda *_: self.add_eq_dialog()),
+                         ("add-boost", lambda *_: self.add_boost_dialog()),
                          ("help", lambda *_: self.show_help())):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -225,6 +233,9 @@ class Window(Adw.ApplicationWindow):
         if name in ("E", "e") and shift:
             self.add_eq_dialog()
             return True
+        if name in ("B", "b") and shift:
+            self.add_boost_dialog()
+            return True
         if name in ("M", "m") and shift:
             self.add_vmic_dialog()
             return True
@@ -267,6 +278,11 @@ class Window(Adw.ApplicationWindow):
         def made(name):
             self.canvas.selected = self.app.model.add_eq(name)
         self._entry_dialog("New equalizer", "Equalizer", "Add", made)
+
+    def add_boost_dialog(self):
+        def made(name):
+            self.canvas.selected = self.app.model.add_boost(name)
+        self._entry_dialog("New volume booster", "Booster", "Add", made)
 
     # ------------------------------------------------------------ pinned apps
     def add_pin_dialog(self, pos=None):
@@ -387,6 +403,7 @@ class Window(Adw.ApplicationWindow):
             items = [("Add app or website…", lambda: self.add_pin_dialog(pos=list(self.canvas.to_world(x, y)))),
                      ("Add bus…", self.add_bus_dialog),
                      ("Add equalizer…", self.add_eq_dialog),
+                     ("Add volume booster…", self.add_boost_dialog),
                      ("Add virtual mic…", self.add_vmic_dialog),
                      ("Frame all", self.canvas.frame_all),
                      ("Tidy layout", self.canvas.auto_arrange)]
@@ -419,6 +436,14 @@ class Window(Adw.ApplicationWindow):
                             "Rename bus", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                          ("Unplug outputs", lambda: m.silence(n.key)),
                          ("Delete bus", lambda: m.delete_bus(n.key))]
+            elif n.kind == "eq" and getattr(n, "boost", False):
+                items = [(f"Boost +{db} dB", (lambda db=db: m.set_eq_preset(
+                             n.key, [db], label=f"Boost {n.title} +{db} dB")))
+                         for db in (0, 6, 12, 18, 24)]
+                items += [("Rename…", lambda: self._entry_dialog(
+                              "Rename volume booster", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
+                          ("Unplug outputs", lambda: m.silence(n.key)),
+                          ("Delete volume booster", lambda: m.delete_bus(n.key))]
             elif n.kind == "eq":
                 items = [(f"Preset: {name}", (lambda name=name, g=g: m.set_eq_preset(
                              n.key, g, label=f"{name} preset on {n.title}")))

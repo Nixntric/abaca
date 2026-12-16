@@ -5,7 +5,7 @@ import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango
 
-from .eq import LABELS as EQ_LABELS, MAX_DB as EQ_MAX
+from .eq import BOOST_MAX_DB, LABELS as EQ_LABELS, MAX_DB as EQ_MAX
 
 W = 224          # node width (world units)
 HEAD = 30        # header height
@@ -17,6 +17,8 @@ METER = (10, HEAD + 27, W - 20, 4)
 EQ_H = 138       # extra height of an equalizer block
 EQ_AREA = (10, H - 4, W - 20, 92)   # band sliders (x, y, w, h) inside the block
 EQ_BTNS = (H + 112, 20)              # (y, height) of the Reset / Presets row
+BOOST_H = 34     # extra height of a volume booster block
+BOOST_AREA = (10, H - 2, W - 20, 22)  # its gain slider (x, y, w, h)
 
 
 def eq_buttons():
@@ -25,8 +27,14 @@ def eq_buttons():
     return [("reset", 10, half), ("presets", 10 + half + 6, half)]
 
 
+def is_boost(n):
+    return n.kind == "eq" and getattr(n, "boost", False)
+
+
 def node_h(n):
-    return H + (EQ_H if n.kind == "eq" else 0)
+    if n.kind != "eq":
+        return H
+    return H + (BOOST_H if is_boost(n) else EQ_H)
 COLS = {"app": 40, "stream": 40, "source": 40, "bus": 400, "eq": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
 
 HEADER_COL = {
@@ -437,7 +445,16 @@ class Canvas(Gtk.Widget):
         if n_press == 2:
             wx, wy = self.to_world(x, y)
             n = self.node_at(wx, wy)
-            if n and n.kind == "eq":
+            if n and is_boost(n):
+                nx, ny = self.pos(n)
+                if self._boost_at(n, wx - nx, wy - ny):
+                    self.m.history.cancel()
+                    self.drag = None
+                    self.m.history.begin()
+                    self.m.set_eq_gain(n.key, 0, 0)
+                    self.m.history.commit(f"Reset {n.title} to 0 dB", changed="auto")
+                    return
+            elif n and n.kind == "eq":
                 nx, ny = self.pos(n)
                 band = self._eq_band_at(n, wx - nx, wy - ny)
                 if band is not None:
@@ -486,6 +503,11 @@ class Canvas(Gtk.Widget):
             if n.volume is not None and W - 34 <= lx <= W - 4 and ly <= HEAD:
                 self.drag = {"mode": "mute", "node": n}
                 return
+            if self._boost_at(n, lx, ly):
+                self.m.history.begin()
+                self.drag = {"mode": "boost", "node": n}
+                self._set_boost_from(n, lx)
+                return
             btn = self._eq_button_at(n, lx, ly)
             if btn:
                 self.drag = {"mode": "button", "node": n, "button": btn}
@@ -508,8 +530,18 @@ class Canvas(Gtk.Widget):
             self._start_pan(x, y)
         self.queue_draw()
 
+    def _boost_at(self, n, lx, ly):
+        if not is_boost(n):
+            return False
+        bx, by, bw, bh = BOOST_AREA
+        return bx <= lx <= bx + bw and by - 4 <= ly <= by + bh + 4
+
+    def _set_boost_from(self, n, lx):
+        bx, _, bw, _ = BOOST_AREA
+        self.m.set_eq_gain(n.key, 0, max(0.0, min(1.0, (lx - bx) / bw)) * BOOST_MAX_DB)
+
     def _eq_button_at(self, n, lx, ly):
-        if n.kind != "eq":
+        if n.kind != "eq" or is_boost(n):
             return None
         by, bh = EQ_BTNS
         if not by <= ly <= by + bh:
@@ -520,7 +552,7 @@ class Canvas(Gtk.Widget):
         return None
 
     def _eq_band_at(self, n, lx, ly):
-        if n.kind != "eq":
+        if n.kind != "eq" or is_boost(n):
             return None
         ex, ey, ew, eh = EQ_AREA
         if not (ex <= lx <= ex + ew and ey <= ly <= ey + eh + 14):
@@ -552,6 +584,9 @@ class Canvas(Gtk.Widget):
         elif d["mode"] == "volume":
             nx, _ = self.pos(d["node"])
             self._set_vol_from(d["node"], wx - nx)
+        elif d["mode"] == "boost":
+            nx, _ = self.pos(d["node"])
+            self._set_boost_from(d["node"], wx - nx)
         elif d["mode"] == "eq":
             _, ny = self.pos(d["node"])
             self._set_band_from(d["node"], d["band"], wy - ny)
@@ -585,6 +620,8 @@ class Canvas(Gtk.Widget):
             self.m.history.commit(f"Move {d['node'].title}", changed=moved)
         elif d["mode"] == "volume":
             self.m.history.commit(f"Volume of {d['node'].title}", changed="auto")
+        elif d["mode"] == "boost":
+            self.m.history.commit(f"Boost on {d['node'].title}", changed="auto")
         elif d["mode"] == "eq":
             from .eq import LABELS
             self.m.history.commit(f"EQ {LABELS[d['band']]} on {d['node'].title}", changed="auto")
@@ -977,7 +1014,9 @@ class Canvas(Gtk.Widget):
         cr.show_layout(lay)
 
         self._draw_meter(cr, n, x, y, dim)
-        if n.kind == "eq":
+        if is_boost(n):
+            self._draw_boost(cr, n, x, y, dim)
+        elif n.kind == "eq":
             self._draw_eq(cr, n, x, y, dim)
 
         # sockets
@@ -1017,6 +1056,26 @@ class Canvas(Gtk.Widget):
             cr.rectangle(x + mx + mw * lo, y + my, mw * seg, mh)
             _rgb(cr, col, 0.5 if dim else 0.95)
             cr.fill()
+
+    def _draw_boost(self, cr, n, x, y, dim):
+        bx, by, bw, bh = BOOST_AREA
+        bx, by = x + bx, y + by
+        db = (getattr(n, "gains", None) or [0])[0]
+        frac = max(0.0, min(1.0, db / BOOST_MAX_DB))
+        _rrect(cr, bx, by, bw, bh, 5)
+        cr.set_source_rgba(0, 0, 0, 0.3)
+        cr.fill()
+        if frac > 0:
+            _rrect(cr, bx, by, max(10.0, bw * frac), bh, 5)
+            # turns warmer as the boost gets large enough to clip easily
+            col = (0.38, 0.70, 0.82) if db <= 12 else (0.85, 0.55, 0.25)
+            _rgb(cr, col, 0.45 if dim else 0.85)
+            cr.fill()
+        lay = self._layout(cr, f"Boost +{db:g} dB  (×{10 ** (db / 20):.1f})", 10.5)
+        _, lr = lay.get_pixel_extents()
+        cr.move_to(bx + (bw - lr.width) / 2, by + (bh - lr.height) / 2 - 1)
+        cr.set_source_rgba(1, 1, 1, 0.5 if dim else 0.95)
+        cr.show_layout(lay)
 
     def _draw_eq(self, cr, n, x, y, dim):
         ex, ey, ew, eh = EQ_AREA
