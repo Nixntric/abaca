@@ -111,6 +111,14 @@ class Pen:
         self.clips = 0
         self._sub = False
         self._open = False
+        # the path so far, if it is one plain shape GTK can draw natively:
+        # None = empty, ("rect", Rect) / ("rrect", RoundedRect), False = a real path.
+        # Native colour/border nodes are drawn on the GPU; arbitrary Gsk paths
+        # get rasterised on the CPU every frame, which is what made Abaca lag.
+        self.shape = None
+
+    def _mark(self, shape=False):
+        self.shape = shape if self.shape is None else False
 
     # state
     def save(self):
@@ -151,26 +159,32 @@ class Pen:
 
     # path
     def move_to(self, x, y):
+        self.shape = False
         self._open = True
         self.b.move_to(x, y)
         self.cur = (x, y)
 
     def line_to(self, x, y):
+        self.shape = False
         self.b.line_to(x, y)
         self.cur = (x, y)
 
     def curve_to(self, x1, y1, x2, y2, x3, y3):
+        self.shape = False
         self.b.cubic_to(x1, y1, x2, y2, x3, y3)
         self.cur = (x3, y3)
 
     def rectangle(self, x, y, w, h):
-        self.b.add_rect(Graphene.Rect().init(x, y, w, h))
+        r = Graphene.Rect().init(x, y, w, h)
+        self._mark(("rect", r))
+        self.b.add_rect(r)
 
     def rrect(self, x, y, w, h, r, top_only=False):
         # GTK's own rounded rectangle: much cheaper than four arcs built in Python
         rr = Gsk.RoundedRect()
         c, z = Graphene.Size().init(r, r), Graphene.Size().init(0, 0)
         rr.init(Graphene.Rect().init(x, y, w, h), c, c, z if top_only else c, z if top_only else c)
+        self._mark(("rrect", rr))
         self.b.add_rounded_rect(rr)
         self._sub = False
         self._open = False
@@ -179,12 +193,17 @@ class Pen:
         self._sub = True
 
     def close_path(self):
+        self.shape = False
         self.b.close()
 
     def arc(self, cx, cy, r, a1, a2):
         if a2 - a1 >= 2 * math.pi - 1e-6:
+            rr = Gsk.RoundedRect()
+            rr.init_from_rect(Graphene.Rect().init(cx - r, cy - r, 2 * r, 2 * r), r)
+            self._mark(("rrect", rr))
             self.b.add_circle(Graphene.Point().init(cx, cy), r)
             return
+        self.shape = False
         sx, sy = cx + r * math.cos(a1), cy + r * math.sin(a1)
         if self._sub or not self._open:
             self.b.move_to(sx, sy)
@@ -213,15 +232,50 @@ class Pen:
         else:
             self._sub = False
             self._open = False
+            self.shape = None
         return path
 
+    def _native(self, keep):
+        """The plain shape to draw natively (clearing the path unless kept), or None."""
+        sh = self.shape
+        if not sh:
+            return None
+        if not keep:
+            self.b = Gsk.PathBuilder.new()
+            self._sub = False
+            self._open = False
+            self.shape = None
+        return sh
+
     def fill(self, keep=False):
-        self.s.append_fill(self._take(keep), Gsk.FillRule.WINDING, self.rgba)
+        sh = self._native(keep)
+        if sh and sh[0] == "rect":
+            self.s.append_color(self.rgba, sh[1])
+        elif sh:
+            self.s.push_rounded_clip(sh[1])
+            self.s.append_color(self.rgba, sh[1].bounds)
+            self.s.pop()
+        else:
+            self.s.append_fill(self._take(keep), Gsk.FillRule.WINDING, self.rgba)
 
     def fill_preserve(self):
         self.fill(keep=True)
 
     def stroke(self, keep=False):
+        if self.shape and not self.dash[0]:
+            # an outline centred on the shape's edge, as a native border
+            sh = self._native(keep)
+            h = self.lw / 2
+            rr = Gsk.RoundedRect()
+            if sh[0] == "rect":
+                b = sh[1]
+                rr.init_from_rect(Graphene.Rect().init(b.get_x() - h, b.get_y() - h,
+                                                       b.get_width() + self.lw, b.get_height() + self.lw), 0)
+            else:
+                rr.init(sh[1].bounds, *(Graphene.Size().init(c.width, c.height) for c in sh[1].corner))
+                rr.shrink(-h, -h, -h, -h)
+            self.s.append_border(rr, [self.lw] * 4, [self.rgba] * 4)
+            return
         st = Gsk.Stroke.new(self.lw)
         st.set_line_cap(Gsk.LineCap.ROUND)
         if self.dash[0]:
@@ -233,7 +287,13 @@ class Pen:
         self.stroke(keep=True)
 
     def clip(self):
-        self.s.push_fill(self._take(False), Gsk.FillRule.WINDING)
+        sh = self._native(False)
+        if sh and sh[0] == "rect":
+            self.s.push_clip(sh[1])
+        elif sh:
+            self.s.push_rounded_clip(sh[1])
+        else:
+            self.s.push_fill(self._take(False), Gsk.FillRule.WINDING)
         self.clips += 1
 
     def paint(self):
@@ -258,6 +318,9 @@ class Canvas(Gtk.Widget):
         self.ox, self.oy, self.zoom = view
         self.auto_pos = {}
         self._fresh = []             # nodes placed since the last frame
+        self._node_cache = {}        # node key -> (state it was drawn with, Gsk.RenderNode)
+        self._node_cache_used = set()
+        self._bg_cache = (None, None)
         self.need_frame = False
         self.selected = None
         self.hover = None
@@ -847,8 +910,11 @@ class Canvas(Gtk.Widget):
             if self.drag and self.drag.get("pickup") is w:
                 continue
             self._draw_wire(cr, w, hot)
+        self._node_cache_used = set()
         for n in self.ordered_nodes():
             self._draw_node(cr, n)
+        for k in set(self._node_cache) - self._node_cache_used:
+            del self._node_cache[k]
         cr.restore()
 
         # icons on top of headers
@@ -880,6 +946,15 @@ class Canvas(Gtk.Widget):
         snap.pop()
 
     def _draw_bg(self, cr, vw, vh):
+        key = (vw, vh, self.ox, self.oy, self.zoom)
+        if self._bg_cache[0] != key:
+            sub = Gtk.Snapshot()
+            self._draw_grid(Pen(sub, self), vw, vh)
+            self._bg_cache = (key, sub.to_node())
+        if self._bg_cache[1] is not None:
+            cr.s.append_node(self._bg_cache[1])
+
+    def _draw_grid(self, cr, vw, vh):
         cr.set_source_rgb(0.114, 0.114, 0.114)
         cr.paint()
         step = 25 * self.zoom
@@ -889,17 +964,17 @@ class Canvas(Gtk.Widget):
             s = step * (5 if big else 1)
             cr.set_source_rgb(col, col, col)
             cr.set_line_width(1)
+            # 1 px colour rectangles: native GPU nodes, unlike stroked paths
             x = self.ox % s
             while x < vw:
-                cr.move_to(int(x) + 0.5, 0)
-                cr.line_to(int(x) + 0.5, vh)
+                cr.rectangle(int(x), 0, 1, vh)
+                cr.fill()
                 x += s
             y = self.oy % s
             while y < vh:
-                cr.move_to(0, int(y) + 0.5)
-                cr.line_to(vw, int(y) + 0.5)
+                cr.rectangle(0, int(y), vw, 1)
+                cr.fill()
                 y += s
-            cr.stroke()
 
     def _draw_wire(self, cr, w, hot):
         p = self.wire_pts(w)
@@ -933,11 +1008,36 @@ class Canvas(Gtk.Widget):
                 cr.fill()
 
     def _draw_node(self, cr, n):
+        """A block's static look is drawn once into a render node and reused every
+        frame until something it shows changes; only the level meter is per-frame."""
         x, y = self.pos(n)
-        dim = not n.live
-        sel = self.selected == n.key
         drag = self.drag
-        target = drag and drag.get("mode") == "wire" and drag.get("target") is n
+        sel = self.selected == n.key
+        target = bool(drag and drag.get("mode") == "wire" and drag.get("target") is n)
+        hov = self.hover[1] if self.hover and self.hover[0] == n.key else None
+        btn = drag.get("button") if drag and drag.get("mode") == "button" and drag.get("node") is n else None
+        key = (n.kind, n.title, n.subtitle, None if n.volume is None else round(n.volume, 3), n.muted,
+               n.is_default, n.live, n.active, getattr(n, "connected", None), getattr(n, "connecting", None),
+               tuple(getattr(n, "gains", None) or ()), getattr(n, "boost", False), n.has_in, n.has_out,
+               sel, target, hov, btn, getattr(self, "_layout_font", None))
+        c = self._node_cache.get(n.key)
+        if c is None or c[0] != key:
+            sub = Gtk.Snapshot()
+            self._draw_node_body(Pen(sub, self), n, sel, target)
+            c = self._node_cache[n.key] = (key, sub.to_node())
+        self._node_cache_used.add(n.key)
+        if c[1] is not None:
+            cr.s.save()
+            cr.translate(x, y)
+            cr.s.append_node(c[1])
+            cr.s.restore()
+        self._draw_meter(cr, n, x, y, not n.live)
+
+    def _draw_node_body(self, cr, n, sel, target):
+        """Everything of a block but its meter, drawn at (0, 0)."""
+        x = y = 0
+        ox, oy = self.pos(n)
+        dim = not n.live
 
         # shadow
         NH = node_h(n)
@@ -1013,7 +1113,6 @@ class Canvas(Gtk.Widget):
         cr.set_source_rgba(1, 1, 1, 0.5 if dim else 0.9)
         cr.show_layout(lay)
 
-        self._draw_meter(cr, n, x, y, dim)
         if is_boost(n):
             self._draw_boost(cr, n, x, y, dim)
         elif n.kind == "eq":
@@ -1024,6 +1123,7 @@ class Canvas(Gtk.Widget):
             if not ok:
                 continue
             sx2, sy2 = self.sock(n, side)
+            sx2, sy2 = sx2 - ox, sy2 - oy
             hov = self.hover == (n.key, side)
             cr.arc(sx2, sy2, SOCK_R + (1.5 if hov else 0), 0, 2 * math.pi)
             _rgb(cr, SOCKET_COL, 0.55 if dim else 1)
