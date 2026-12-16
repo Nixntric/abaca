@@ -2,7 +2,7 @@
 
 ![Abaca routing apps, mics, buses, an EQ and a virtual mic to speakers, headphones, a TV and a Bluetooth speaker](docs/screenshot.png)
 
-A Blender-style node editor for routing audio on PipeWire. Apps (and browser
+Abaca is a node editor for routing audio on PipeWire. Apps (and browser
 tabs, where the browser gives each its own stream) are nodes on the left,
 outputs on the right, and buses in between. Drag wires to route.
 
