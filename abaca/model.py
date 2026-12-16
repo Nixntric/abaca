@@ -18,7 +18,7 @@ CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "abaca")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 DEFAULT_CONFIG = {
-    "buses": [{"id": "bluetooth", "name": "Bluetooth", "icon": "bluetooth-active-symbolic"}],
+    "buses": [],
     "vmics": [],
     "eqs": [],                # [{id, name, gains[10]}]
     "pins": [],               # [{id, name, match[tokens], host, icon}] apps/sites kept on the canvas
@@ -774,8 +774,7 @@ class Model(GObject.Object):
         bid, i = base, 2
         while self.bus_cfg(bid):
             bid, i = f"{base}-{i}", i + 1
-        icon = "bluetooth-active-symbolic" if "bluetooth" in name.lower() else "media-playlist-shuffle-symbolic"
-        self.config["buses"].append({"id": bid, "name": name, "icon": icon})
+        self.config["buses"].append({"id": bid, "name": name, "icon": "media-playlist-shuffle-symbolic"})
         self.save()
         self._attempts.pop("bus:" + bid, None)
         self.rebuild()
