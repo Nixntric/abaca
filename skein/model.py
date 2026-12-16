@@ -26,7 +26,7 @@ DEFAULT_CONFIG = {
 class CNode:
     def __init__(self, key, kind, title, subtitle="", icon=None):
         self.key = key
-        self.kind = kind          # stream | source | bus | sink | bt | vmic
+        self.kind = kind          # stream | source | bus | sink | bt | vmic | recorder
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
@@ -43,11 +43,11 @@ class CNode:
 
     @property
     def has_in(self):
-        return self.kind in ("bus", "sink", "bt", "vmic")
+        return self.kind in ("bus", "sink", "bt", "vmic", "recorder")
 
     @property
     def has_out(self):
-        return self.kind in ("stream", "source", "bus")
+        return self.kind in ("stream", "source", "bus", "vmic")
 
     @property
     def saved_routes(self):
@@ -155,6 +155,13 @@ class Model(GObject.Object):
                 c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
                           p.get("application.icon-name") or "audio-x-generic-symbolic")
                 c.app = app
+            elif mc == "Stream/Input/Audio":
+                if p.get("stream.monitor") or p.get("media.name") == "Peak detect":
+                    continue  # volume-meter taps, not real recordings
+                app = p.get("application.name") or p.get("node.description") or name
+                c = CNode(f"rec:{n['id']}", "recorder", app, p.get("media.name", "") or "Recording",
+                          p.get("application.icon-name") or "audio-input-microphone-symbolic")
+                c.app = app
             elif mc == "Audio/Source" and not p.get("node.name", "").startswith(VMIC_PREFIX):
                 desc = p.get("node.description") or name
                 low = (desc + name).lower()
@@ -232,11 +239,13 @@ class Model(GObject.Object):
 
         # stream numbering when an app has several
         counts = {}
-        for c in sorted((c for c in nodes.values() if c.kind == "stream"), key=lambda c: c.pw_id):
-            counts[c.app] = counts.get(c.app, 0) + 1
-            c.app_index = counts[c.app]
-        for c in nodes.values():
-            if c.kind == "stream" and counts[c.app] > 1:
+        apps = [c for c in nodes.values() if c.kind in ("stream", "recorder")]
+        for c in sorted(apps, key=lambda c: c.pw_id):
+            k = (c.kind, c.app)
+            counts[k] = counts.get(k, 0) + 1
+            c.app_index = counts[k]
+        for c in apps:
+            if counts[(c.kind, c.app)] > 1:
                 c.title = f"{c.app} {c.app_index}"
 
         # wires from real links
@@ -246,6 +255,8 @@ class Model(GObject.Object):
             info = l.get("info") or {}
             a, b = by_id.get(info.get("output-node-id")), by_id.get(info.get("input-node-id"))
             if not a or not b or not a.has_out or not b.has_in or a is b:
+                continue
+            if a.kind == "vmic" and b.kind != "recorder":
                 continue
             if a.kind == "bus":
                 port = ports.get(info.get("output-port-id"))
@@ -350,9 +361,23 @@ class Model(GObject.Object):
         return False
 
     # ------------------------------------------------------------ actions
+    @staticmethod
+    def can_link(src, dst):
+        if not src or not dst or src is dst or not src.has_out or not dst.has_in:
+            return False
+        if dst.kind == "recorder":
+            return src.kind in ("source", "vmic")
+        return src.kind != "vmic"
+
     def connect(self, src_key, dst_key, add=False):
         src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
-        if not src or not dst or not src.has_out or not dst.has_in or src is dst:
+        if not self.can_link(src, dst):
+            return
+        if dst.kind == "recorder":
+            # point the recording app at this mic (it records from one at a time)
+            if src.pw_id is not None and dst.pw_id is not None:
+                self.g.set_target(dst.pw_id, src.name)
+                self.emit("message", f"{dst.title} now records from {src.title}")
             return
         if src.saved_routes:
             if self._bus_reaches(dst_key, src_key):
@@ -403,6 +428,9 @@ class Model(GObject.Object):
         src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
         if not src or not dst:
             return
+        if dst.kind == "recorder":
+            self.emit("message", f"To change what {dst.title} hears, drag its wire to another mic.")
+            return
         if src.saved_routes:
             routes = self.routes(src.key)
             if dst_key in routes:
@@ -437,7 +465,10 @@ class Model(GObject.Object):
     def reroute(self, src_key, old_key, new_key):
         """Move one existing wire's far end from old_key to new_key."""
         src, old, new = (self.nodes.get(k) for k in (src_key, old_key, new_key))
-        if not src or not old or not new or not new.has_in:
+        if not src or not old or not new or not self.can_link(src, new):
+            return
+        if old.kind == "recorder" or new.kind == "recorder":
+            self.connect(src_key, new_key)
             return
         if src.saved_routes:
             if self._bus_reaches(new_key, src_key):

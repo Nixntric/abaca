@@ -37,6 +37,10 @@ Zoom can pick. Wire a real mic, an app or a bus into it to send that sound to \
 them. Wiring an app into a virtual mic adds a copy, so you still hear it. \
 Mic wiring is saved like bus wiring.
 
+Apps that are recording (a call, OBS…) appear on the far right with a wire \
+from the mic they listen to. Drag from a mic or virtual mic onto one, or drag \
+backwards from its socket to a mic, to switch what it records.
+
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
 

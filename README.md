@@ -19,6 +19,9 @@ Your microphones appear on the left. **Virtual mics** (Add → Virtual mic, or
 Shift+M) are fake microphones other apps (Discord, OBS, Zoom…) can select;
 wire a mic, an app or a bus into one. Mic wiring is saved like bus wiring.
 
+Apps that are recording (calls, OBS…) appear on the far right, wired from
+the mic they listen to; drag a different mic onto one to switch it.
+
 Run `bin/skein`. Closing the window keeps it running in the background to
 maintain bus routes; Quit is in the menu. "Start at login" is in the menu too.
 

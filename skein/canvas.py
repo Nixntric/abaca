@@ -11,7 +11,7 @@ H = 98           # node height
 SOCK_DY = HEAD + 19
 SOCK_R = 7
 SLIDER = (10, HEAD + 36, W - 20, 22)
-COLS = {"stream": 40, "source": 40, "bus": 400, "sink": 760, "bt": 760, "vmic": 760}
+COLS = {"stream": 40, "source": 40, "bus": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
 
 HEADER_COL = {
     "stream": (0.16, 0.42, 0.37),
@@ -20,6 +20,7 @@ HEADER_COL = {
     "bt": (0.18, 0.35, 0.58),
     "source": (0.55, 0.22, 0.32),
     "vmic": (0.27, 0.45, 0.20),
+    "recorder": (0.42, 0.36, 0.14),
 }
 SOCKET_COL = (0.78, 0.78, 0.16)
 SELECT_COL = (1.0, 0.63, 0.16)
@@ -208,6 +209,7 @@ class Canvas(Gtk.Widget):
         view = model.config.get("view") or [40, 30, 1.0]
         self.ox, self.oy, self.zoom = view
         self.auto_pos = {}
+        self._fresh = []             # nodes placed since the last frame
         self.selected = None
         self.hover = None
         self.drag = None             # dict describing the gesture in progress
@@ -263,8 +265,8 @@ class Canvas(Gtk.Widget):
         return x * self.zoom + self.ox, y * self.zoom + self.oy
 
     def pos_key(self, n):
-        if n.kind == "stream":
-            return f"app:{n.app}#{getattr(n, 'app_index', 1)}"
+        if n.kind in ("stream", "recorder"):
+            return f"{'app' if n.kind == 'stream' else 'rec'}:{n.app}#{getattr(n, 'app_index', 1)}"
         return n.key
 
     def pos(self, n):
@@ -279,7 +281,8 @@ class Canvas(Gtk.Widget):
                   if o is not n and (self.pos_key(o) in self.m.config["positions"] or self.pos_key(o) in self.auto_pos)]
         while any(abs(ox - x) < W and abs(oy - y) < H + 16 for ox, oy in others):
             y += 24
-        if n.kind == "stream":
+        self._fresh.append((x, y))
+        if n.kind in ("stream", "recorder"):
             self.auto_pos[pk] = [x, y]       # apps come and go: session only
         else:
             self.m.config["positions"][pk] = [x, y]   # devices/buses: keep put
@@ -288,11 +291,11 @@ class Canvas(Gtk.Widget):
 
     def layout(self):
         """Place new nodes in a stable order (outputs, buses, then apps)."""
-        for n in sorted(self.ordered_nodes(), key=lambda n: n.kind == "stream"):
+        for n in sorted(self.ordered_nodes(), key=lambda n: n.kind in ("stream", "recorder")):
             self.pos(n)
 
     def ordered_nodes(self):
-        order = {"stream": 0, "source": 1, "bus": 2, "sink": 3, "bt": 4, "vmic": 5}
+        order = {"stream": 0, "source": 1, "bus": 2, "sink": 3, "bt": 4, "vmic": 5, "recorder": 6}
         return sorted(self.m.nodes.values(), key=lambda n: (order[n.kind], n.pw_id is None, n.pw_id or 0, n.key))
 
     def sock(self, n, side):
@@ -386,7 +389,7 @@ class Canvas(Gtk.Widget):
             return
         if n and side == "in":
             ws = self.m.wires_to(n.key)
-            if ws:
+            if ws and n.kind != "recorder":
                 w = ws[-1]
                 self.drag = {"mode": "wire", "from": self.m.nodes[w.src], "side": "out",
                              "pickup": w, "shift": shift}
@@ -452,11 +455,8 @@ class Canvas(Gtk.Widget):
             n = self.node_at(wx, wy, pad=10)
         if not n or n is d["from"]:
             return None
-        if want == "in" and not n.has_in:
-            return None
-        if want == "out" and not n.has_out:
-            return None
-        return n
+        src, dst = (d["from"], n) if want == "in" else (n, d["from"])
+        return n if self.m.can_link(src, dst) else None
 
     def _l_end(self, g, dx, dy):
         d, self.drag = self.drag, None
@@ -625,6 +625,12 @@ class Canvas(Gtk.Widget):
     def do_snapshot(self, snap):
         vw, vh = self.get_width(), self.get_height()
         self.layout()
+        if self._fresh:
+            fresh, self._fresh = self._fresh, []
+            off = any(not (0 <= sx and sx + W * self.zoom <= vw and 0 <= sy and sy + H * self.zoom <= vh)
+                      for sx, sy in (self.to_screen(x, y) for x, y in fresh))
+            if off and not self.drag and vw > 1:
+                GLib.idle_add(lambda: (self.frame_all(), False)[1])
         snap.push_clip(Graphene.Rect().init(0, 0, vw, vh))
         cr = Pen(snap, self)
         self._draw_bg(cr, vw, vh)
