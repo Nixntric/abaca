@@ -500,7 +500,8 @@ class Model(GObject.Object):
         if host:
             return f"site:{host}"
         if self.tabs and self.tabs.is_browser(stream.props or {}):
-            return None          # a tab whose website isn't known yet
+            # a tab whose website isn't known (yet): it waits in a browser block
+            return "browser:" + pinmod.norm((stream.props or {}).get("application.name") or stream.app)
         return "app:" + pinmod.norm((stream.props or {}).get("application.name") or stream.app)
 
     def _note(self, pk):
@@ -520,23 +521,26 @@ class Model(GObject.Object):
             pk = self.assign.get(c.pw_id)
             if pk:
                 pc = by_key[pk]
-                if not pc.get("host") or not host or pinmod.host_matches(pc["host"], host):
+                waiting = (pc.get("ident") or "").startswith("browser:")
+                if not host or (pc.get("host") and pinmod.host_matches(pc["host"], host)) \
+                        or (not pc.get("host") and not waiting):
                     continue
                 # the tab turned out to be (or navigated to) another site
                 log(f"blocks           stream {c.pw_id} leaves {pk}: now {ident}")
                 del self.assign[c.pw_id]
             toks = pinmod.stream_tokens(c.props or {}) - pinmod.GENERIC_TOKENS
             taken = set(self.assign.values())
-            cands = [f"pin:{p['id']}" for p in self.config["pins"]
-                     if (pinmod.host_matches(p["host"], host) if p.get("host") and host
-                         else (not p.get("host") and not host and ident
-                               and pinmod.tokens_match(p.get("match") or [], toks)))]
+            if ident.startswith("browser:"):
+                cands = [f"pin:{p['id']}" for p in self.config["pins"] if p.get("ident") == ident]
+            else:
+                cands = [f"pin:{p['id']}" for p in self.config["pins"]
+                         if (pinmod.host_matches(p["host"], host) if p.get("host") and host
+                             else (not p.get("host") and not host and not (p.get("ident") or "").startswith("browser:")
+                                   and pinmod.tokens_match(p.get("match") or [], toks)))]
             free = [k for k in cands if k not in taken]
             if free:
                 self.assign[c.pw_id] = free[0]
                 continue
-            if not ident:
-                continue          # unknown tab: shown on its own until the site is known
             p = c.props or {}
             name = host or p.get("application.name") or c.app
             pid, i = _slug(host or name), 2
@@ -583,8 +587,8 @@ class Model(GObject.Object):
                 keep = mains[0].name if mains and cur not in {d.name for d in mains} else cur
                 keep_key = next((k for k in have if self.nodes.get(k) and self.nodes[k].name == keep), None)
                 goal = wk | ({keep_key} if keep_key and not mains else set())
-                if keep == cur and set(have) == goal:
-                    continue
+                if keep == cur and (set(have) == goal or not have):
+                    continue   # in place (or paused: nothing linked until it plays)
                 self._recheck_soon()
                 if not self._try(("pin", s.pw_id), 0.8):
                     continue
