@@ -21,6 +21,9 @@ PRESETS = {
     "Treble boost": [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
     "Loudness (quiet listening)": [6, 4, 2, 0, -1, -1, 0, 2, 4, 5],
     "Small speaker": [-8, -4, 2, 3, 2, 1, 1, 2, 2, 0],
+    # Mic presets: cut rumble and the 200-300 Hz "mud", lift presence (2-5k) and air (8k+)
+    "Mic: clear voice": [-12, -9, -4, -3, -1, 0, 2, 4, 5, 3],
+    "Mic: muffled fix (strong)": [-12, -10, -5, -5, -2, 0, 3, 6, 8, 6],
 }
 
 CONF_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
