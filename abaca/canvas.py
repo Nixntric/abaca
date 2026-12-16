@@ -40,9 +40,13 @@ HEADER_COL = {
     "recorder": (0.42, 0.36, 0.14),
     "eq": (0.13, 0.40, 0.52),
 }
+ANIM_US = 33_000              # animation frame interval (µs)
 SOCKET_COL = (0.78, 0.78, 0.16)
 SELECT_COL = (1.0, 0.63, 0.16)
 ACCENT = (0.28, 0.45, 0.70)
+
+
+_RGBA = {}   # colour cache: building a Gdk.RGBA is slow in Python
 
 
 def _rgb(cr, c, a=1.0):
@@ -50,6 +54,9 @@ def _rgb(cr, c, a=1.0):
 
 
 def _rrect(cr, x, y, w, h, r, top_only=False):
+    if hasattr(cr, "rrect"):
+        cr.rrect(x, y, w, h, r, top_only)
+        return
     cr.new_sub_path()
     cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
     if top_only:
@@ -100,7 +107,7 @@ class Pen:
     # state
     def save(self):
         self.s.save()
-        self.stack.append((self.rgba.copy(), self.lw, self.dash, self.clips))
+        self.stack.append((self.rgba, self.lw, self.dash, self.clips))
         self.clips = 0
 
     def restore(self):
@@ -116,8 +123,14 @@ class Pen:
         self.s.scale(x, y)
 
     def set_source_rgba(self, r, g, b, a=1.0):
-        self.rgba = Gdk.RGBA()
-        self.rgba.red, self.rgba.green, self.rgba.blue, self.rgba.alpha = r, g, b, a
+        k = (r, g, b, a)
+        c = _RGBA.get(k)
+        if c is None:
+            if len(_RGBA) > 4000:
+                _RGBA.clear()
+            c = _RGBA[k] = Gdk.RGBA()
+            c.red, c.green, c.blue, c.alpha = r, g, b, a
+        self.rgba = c    # shared and never changed in place
 
     def set_source_rgb(self, r, g, b):
         self.set_source_rgba(r, g, b, 1.0)
@@ -144,6 +157,15 @@ class Pen:
 
     def rectangle(self, x, y, w, h):
         self.b.add_rect(Graphene.Rect().init(x, y, w, h))
+
+    def rrect(self, x, y, w, h, r, top_only=False):
+        # GTK's own rounded rectangle: much cheaper than four arcs built in Python
+        rr = Gsk.RoundedRect()
+        c, z = Graphene.Size().init(r, r), Graphene.Size().init(0, 0)
+        rr.init(Graphene.Rect().init(x, y, w, h), c, c, z if top_only else c, z if top_only else c)
+        self.b.add_rounded_rect(rr)
+        self._sub = False
+        self._open = False
 
     def new_sub_path(self):
         self._sub = True
@@ -237,6 +259,8 @@ class Canvas(Gtk.Widget):
         self._tick = None
         self._phase = 0.0
         self._meter_disp = {}        # node key -> smoothed level shown
+        self._layouts = {}           # (text, size, bold, width) -> Pango layout
+        self._anim_t = 0             # frame time of the last animation redraw
         self._meter_t = time.monotonic()
 
         model.connect("changed", lambda *_: self.queue_draw())
@@ -702,8 +726,13 @@ class Canvas(Gtk.Widget):
     def _on_tick(self, widget, clock):
         if (any(w.active for w in self.m.wires) or any(n.connecting for n in self.m.nodes.values())
                 or any(v > 0.001 for v in self._meter_disp.values())):
-            self._phase = (clock.get_frame_time() / 1e6)
-            self.queue_draw()
+            # animate at ~30 fps, not at the monitor's rate (165 Hz here): a full
+            # redraw every frame kept the main thread busy and made the app lag
+            ft = clock.get_frame_time()
+            if ft - self._anim_t >= ANIM_US:
+                self._anim_t = ft
+                self._phase = ft / 1e6
+                self.queue_draw()
         return True
 
     # ------------------------------------------------------------ drawing
@@ -732,6 +761,17 @@ class Canvas(Gtk.Widget):
         return self._icons[key]
 
     def _layout(self, cr, text, size, bold=False, width=None):
+        # layouts are cached: shaping text every frame was a big part of each redraw
+        k = (text, size, bold, width)
+        lay = self._layouts.get(k)
+        if lay is not None:
+            return lay
+        if len(self._layouts) > 600:
+            self._layouts.clear()
+        lay = self._layouts[k] = self._make_layout(text, size, bold, width)
+        return lay
+
+    def _make_layout(self, text, size, bold, width):
         lay = self.create_pango_layout(None)
         fd = self.get_pango_context().get_font_description().copy()
         fd.set_absolute_size(size * Pango.SCALE)
@@ -746,6 +786,9 @@ class Canvas(Gtk.Widget):
 
     def do_snapshot(self, snap):
         vw, vh = self.get_width(), self.get_height()
+        font = (self.get_pango_context().get_font_description().to_string(), self.get_scale_factor())
+        if font != getattr(self, "_layout_font", None):
+            self._layout_font, self._layouts = font, {}
         self.layout()
         if self.need_frame and vw > 300 and vh > 200 and len(self.m.nodes) > 1:
             self.need_frame = False
