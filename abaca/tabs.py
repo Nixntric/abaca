@@ -5,6 +5,7 @@ every one "Playback". The companion extension (browser-extension/) posts the
 browser's tabs and the moments each one started making sound; we pair those
 moments with the moments streams appear or un-pause."""
 
+from .log import log
 import json
 import os
 import threading
@@ -146,7 +147,7 @@ class TabTracker(GObject.Object):
                       if abs(t2 - ts) <= WINDOW and self.streams.get(s, {}).get("browser") == br}
             if len(rivals) != 1:
                 continue
-            self._pair(sid, b, tid)
+            self._pair(sid, b, tid, "timing")
             self.stream_events = [e for e in self.stream_events if e[1] != sid]
             self.tab_events = [e for e in self.tab_events if not (e[1] == b and e[2] == tid)]
 
@@ -157,12 +158,16 @@ class TabTracker(GObject.Object):
                              if st["browser"] == name and s not in self.mapping and not st["corked"]]
             loud = [tid for tid, t in info["tabs"].items() if t["audible"] and tid not in mapped_tabs]
             if len(loose_streams) == 1 and len(loud) == 1:
-                self._pair(loose_streams[0], name, loud[0])
+                self._pair(loose_streams[0], name, loud[0], "elimination")
 
-    def _pair(self, sid, browser, tid):
+    def _pair(self, sid, browser, tid, how=""):
         for s, v in list(self.mapping.items()):
             if v == (browser, tid) and s != sid:
                 del self.mapping[s]
+                log(f"tabs             stream {s} unpaired (tab {tid} went to stream {sid})")
+        if self.mapping.get(sid) != (browser, tid):
+            tab = (self.browsers.get(browser) or {}).get("tabs", {}).get(tid) or {}
+            log(f"tabs             stream {sid} = tab {tid} {tab.get('host')!r} {tab.get('title', '')[:40]!r} by {how}")
         self.mapping[sid] = (browser, tid)
 
     # ------------------------------------------------------------ lookup

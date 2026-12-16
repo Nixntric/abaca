@@ -7,6 +7,7 @@ devices. Undo/redo/jump restore a snapshot by diffing it against the live
 graph. PipeWire applies changes asynchronously, so stream wiring that points
 at something still being (re)created is retried for a few seconds."""
 
+from .log import log
 import copy
 import functools
 
@@ -30,6 +31,7 @@ def undoable(label_fn):
                 label = label_fn(self, *a, **kw)
             except Exception:
                 label = fn.__name__.replace("_", " ").capitalize()
+            log(f"USER             {label}")
             h.begin()
             h.depth += 1
             try:

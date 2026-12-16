@@ -2,6 +2,7 @@
 and wires shown on the canvas, and turns wire edits back into PipeWire
 commands."""
 
+from .log import log
 import json
 import os
 import re
@@ -114,6 +115,8 @@ class Model(GObject.Object):
         self._save_id = 0
         self._no_remember = False
         self._warned_browser = False
+        self._seen_apps = {}
+        self._index = {}          # stream id -> ((kind, app), number), stable while it lives
         self.settled = set()      # remembered streams already placed: not steered again
         self.pins = {}            # pin key -> CNode (on the canvas only while idle)
         self.hidden = {}          # stream id -> live stream/recorder of a remembered app
@@ -307,14 +310,22 @@ class Model(GObject.Object):
                     nodes[key].active = True
 
         # stream numbering when an app has several
+        # each stream keeps its number for as long as it lives (no renumbering when
+        # another one stops, so blocks don't swap names or places)
         counts = {}
         apps = [c for c in nodes.values() if c.kind in ("stream", "recorder")]
+        live = {c.pw_id for c in apps}
+        self._index = {sid: v for sid, v in self._index.items() if sid in live}
         for c in sorted(apps, key=lambda c: c.pw_id):
             k = (c.kind, c.app)
             counts[k] = counts.get(k, 0) + 1
-            c.app_index = counts[k]
+            v = self._index.get(c.pw_id)
+            if not v or v[0] != k:
+                used = {i for kk, i in self._index.values() if kk == k}
+                v = self._index[c.pw_id] = (k, next(i for i in range(1, 999) if i not in used))
+            c.app_index = v[1]
         for c in apps:
-            if counts[(c.kind, c.app)] > 1 and not getattr(c, "tab_named", False):
+            if (counts[(c.kind, c.app)] > 1 or c.app_index > 1) and not getattr(c, "tab_named", False):
                 c.title = f"{c.app} {c.app_index}"
 
         # remembered apps / websites. Every live stream keeps its own block (never
@@ -342,6 +353,13 @@ class Model(GObject.Object):
                 pin.subtitle = "Website · waiting for sound" if pin.pin.get("host") else "Waiting for sound"
                 nodes[key] = pin
         self.settled &= {c.pw_id for c in apps}
+        seen = {c.pw_id: (c.kind, c.title, getattr(c, "pin_key", None)) for c in apps}
+        for sid, v in seen.items():
+            if self._seen_apps.get(sid) != v:
+                log(f"graph            {v[0]} {sid} {v[1]!r} remembered-as={v[2]}")
+        for sid in set(self._seen_apps) - set(seen):
+            log(f"graph            {self._seen_apps[sid][0]} {sid} {self._seen_apps[sid][1]!r} gone")
+        self._seen_apps = seen
         self.pins = pins
         self.hidden = hidden
         follow_links, rec_srcs = {}, {}
@@ -660,12 +678,14 @@ class Model(GObject.Object):
                 self.emit("message", "Abaca can't tell which website this is, so it won't remember it. "
                                      "Add the Abaca browser extension to fix that.")
             return
+        # remembered silently: no block of its own on the canvas (only the live
+        # streams show); Add → App or website makes a visible one
         if host:
-            key = self.add_pin(host, host=host, routes=routes)
+            key = self.add_pin(host, host=host, routes=routes, hidden=True)
         else:
             key = self.add_pin(p.get("application.name") or src.app or src.title,
                                match=pinmod.stream_tokens(p), icon=p.get("application.icon-name"),
-                               routes=routes)
+                               routes=routes, hidden=True)
         if key:
             self.config["routes"][key] = routes
             self.save()
@@ -933,12 +953,14 @@ class Model(GObject.Object):
             self.g.destroy(n.pw_id)
         self.rebuild()
 
-    def add_pin(self, name, match=None, host=None, icon=None, routes=None, pos=None):
+    def add_pin(self, name, match=None, host=None, icon=None, routes=None, pos=None, hidden=False):
         """Keep a block for an app (by name tokens) or a website (by hostname)."""
         match = sorted(set(match or []))
         for p in self.config["pins"]:
             if (host and p.get("host") == host) or (not host and not p.get("host") and set(p.get("match") or []) & set(match)):
-                if p.pop("hidden", None):
+                if hidden:
+                    pass
+                elif p.pop("hidden", None):
                     self.save()
                     self.rebuild()
                 else:
@@ -949,6 +971,8 @@ class Model(GObject.Object):
         while self.virt_cfg(f"pin:{pid}"):
             pid, i = f"{base}-{i}", i + 1
         self.config["pins"].append({"id": pid, "name": name, "match": match, "host": host, "icon": icon})
+        if hidden:
+            self.config["pins"][-1]["hidden"] = True
         key = f"pin:{pid}"
         if routes:
             self.config["routes"][key] = list(routes)

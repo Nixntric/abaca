@@ -1,6 +1,7 @@
 """Live view of the PipeWire graph (via `pw-dump --monitor`) plus the
 commands Abaca uses to change it (pw-metadata, pw-link, pw-cli, wpctl)."""
 
+from .log import log, caller
 import json
 import queue
 import subprocess
@@ -158,6 +159,11 @@ class PwGraph(GObject.Object):
 
     # ------------------------------------------------------------ commands
     def _run(self, *argv):
+        if not callable(argv[0]):
+            def nm(a):
+                n = self.objects.get(int(a)) if a.isdigit() else None
+                return f"{a}({self.props(n).get('node.name') or self.props(n).get('port.alias') or ''})" if n else a
+            log(f"{caller():<16} {' '.join(nm(a) for a in argv)}")
         self._cmds.put(list(argv))
 
     def _cmd_worker(self):
