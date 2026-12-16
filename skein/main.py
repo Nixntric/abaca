@@ -13,6 +13,7 @@ from .bluez import Bluez  # noqa: E402
 from .canvas import Canvas  # noqa: E402
 from .model import Model  # noqa: E402
 from .pwgraph import PwGraph  # noqa: E402
+from .tabs import TabTracker  # noqa: E402
 
 APP_ID = os.environ.get("SKEIN_APP_ID", "io.github.nixntric.Skein")  # override for testing
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "skein.desktop")
@@ -238,7 +239,8 @@ class App(Adw.Application):
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         self.graph = PwGraph()
         self.bluez = Bluez()
-        self.model = Model(self.graph, self.bluez)
+        self.tabs = TabTracker()
+        self.model = Model(self.graph, self.bluez, self.tabs)
         self.graph.start()
 
         q = Gio.SimpleAction.new("quit", None)

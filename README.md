@@ -22,6 +22,16 @@ wire a mic, an app or a bus into one. Mic wiring is saved like bus wiring.
 Apps that are recording (calls, OBS…) appear on the far right, wired from
 the mic they listen to; drag a different mic onto one to switch it.
 
+## Browser tabs by name (Brave/Chrome/Chromium)
+
+Chromium browsers give every playing tab its own audio stream but call them
+all "Playback". Install the small extension in `browser-extension/` and Skein
+names each one after its tab: open `brave://extensions`, turn on Developer
+mode, click **Load unpacked** and pick the `browser-extension` folder. It only
+talks to Skein on 127.0.0.1. Skein matches a tab to a stream by when each
+starts playing, so a tab gets its name a moment after its sound starts.
+Firefox already labels its streams with tab titles; no extension needed.
+
 Run `bin/skein`. Closing the window keeps it running in the background to
 maintain bus routes; Quit is in the menu. "Start at login" is in the menu too.
 

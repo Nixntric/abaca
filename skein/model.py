@@ -74,10 +74,11 @@ class Model(GObject.Object):
         "message": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
     }
 
-    def __init__(self, graph, bluez):
+    def __init__(self, graph, bluez, tabs=None):
         super().__init__()
         self.g = graph
         self.bt = bluez
+        self.tabs = tabs
         self.config = self._load()
         self.nodes = {}
         self.wires = []
@@ -88,6 +89,8 @@ class Model(GObject.Object):
         graph.connect("changed", lambda *_: self.rebuild())
         bluez.connect("changed", lambda *_: self.rebuild())
         bluez.connect("message", lambda _b, m: self.emit("message", m))
+        if tabs:
+            tabs.connect("changed", lambda *_: self.rebuild())
 
     # ------------------------------------------------------------ config
     def _load(self):
@@ -143,6 +146,10 @@ class Model(GObject.Object):
         default = g.default_sink_name()
         default_src = g.default_source_name()
         bt_seen = set()
+        if self.tabs:
+            self.tabs.update_streams([
+                (n["id"], P(n)) for n in g.nodes()
+                if P(n).get("media.class") == "Stream/Output/Audio" and self.tabs.is_browser(P(n))])
 
         for n in g.nodes():
             p = P(n)
@@ -155,6 +162,10 @@ class Model(GObject.Object):
                 c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
                           p.get("application.icon-name") or "audio-x-generic-symbolic")
                 c.app = app
+                d = self.tabs.describe(n["id"]) if self.tabs else None
+                if d:
+                    c.title, c.subtitle = d
+                    c.tab_named = True
             elif mc == "Stream/Input/Audio":
                 if p.get("stream.monitor") or p.get("media.name") == "Peak detect":
                     continue  # volume-meter taps, not real recordings
@@ -245,7 +256,7 @@ class Model(GObject.Object):
             counts[k] = counts.get(k, 0) + 1
             c.app_index = counts[k]
         for c in apps:
-            if counts[(c.kind, c.app)] > 1:
+            if counts[(c.kind, c.app)] > 1 and not getattr(c, "tab_named", False):
                 c.title = f"{c.app} {c.app_index}"
 
         # wires from real links
