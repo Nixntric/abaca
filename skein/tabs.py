@@ -166,6 +166,14 @@ class TabTracker(GObject.Object):
         self.mapping[sid] = (browser, tid)
 
     # ------------------------------------------------------------ lookup
+    def host_of(self, sid):
+        """Website of the tab a browser stream belongs to, once it's known."""
+        st, m = self.streams.get(sid), self.mapping.get(sid)
+        if not st or not m:
+            return None
+        tab = (self.browsers.get(st["browser"]) or {}).get("tabs", {}).get(m[1])
+        return (tab or {}).get("host") or None
+
     def describe(self, sid):
         """(title, subtitle) for a browser stream, or None if unknown."""
         st = self.streams.get(sid)

@@ -9,6 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
+from . import pins as pinmod  # noqa: E402
 from .bluez import Bluez  # noqa: E402
 from .eq import PRESETS as EQ_PRESETS  # noqa: E402
 from .canvas import Canvas  # noqa: E402
@@ -53,6 +54,13 @@ Apps that are recording (a call, OBS…) appear on the far right with a wire \
 from the mic they listen to. Drag from a mic or virtual mic onto one, or drag \
 backwards from its socket to a mic, to switch what it records.
 
+<b>Apps before they play</b>
+Add → App or website (Shift+S), or drag an app from Files / a link from the \
+browser onto Skein, to keep a block for it. Wire it now: when the app (or a \
+tab on that website) starts playing, its sound folds into that block and goes \
+where it's wired. Wire a mic into the block to choose what a calling app \
+(Signal, Discord…) records. Right-click a playing app → Keep a block for it.
+
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
 
@@ -77,15 +85,17 @@ class Window(Adw.ApplicationWindow):
         m = app.model
 
         self.canvas = Canvas(m, self.show_menu)
+        self.canvas.on_drop = self._on_drop
         self.toasts = Adw.ToastOverlay(child=self.canvas)
         m.connect("message", lambda _m, msg: self.toast(msg))
 
         header = Adw.HeaderBar()
         addm = Gio.Menu()
+        addm.append("App or website  (Shift+S)", "win.add-pin")
         addm.append("Bus  (Shift+A)", "win.add-bus")
         addm.append("Equalizer  (Shift+E)", "win.add-eq")
         addm.append("Virtual mic  (Shift+M)", "win.add-vmic")
-        add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add a bus or virtual mic")
+        add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add an app, bus, equalizer or virtual mic")
         add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add"))
         header.pack_start(add)
         self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo (Ctrl+Z)")
@@ -119,6 +129,7 @@ class Window(Adw.ApplicationWindow):
 
         for name, cb in (("arrange", lambda *_: self.canvas.auto_arrange()),
                          ("add-bus", lambda *_: self.add_bus_dialog()),
+                         ("add-pin", lambda *_: self.add_pin_dialog()),
                          ("add-vmic", lambda *_: self.add_vmic_dialog()),
                          ("add-eq", lambda *_: self.add_eq_dialog()),
                          ("help", lambda *_: self.show_help())):
@@ -204,6 +215,9 @@ class Window(Adw.ApplicationWindow):
             return True
         if ctrl:
             return False
+        if name in ("S", "s") and shift:
+            self.add_pin_dialog()
+            return True
         if name in ("A", "a") and shift:
             self.add_bus_dialog()
             return True
@@ -218,7 +232,7 @@ class Window(Adw.ApplicationWindow):
             return True
         if name in ("Delete", "x", "BackSpace") and self.canvas.selected:
             n = self.app.model.nodes.get(self.canvas.selected)
-            if n and n.kind in ("bus", "vmic", "eq"):
+            if n and n.kind in ("bus", "vmic", "eq", "app"):
                 self.app.model.delete_bus(n.key)
                 return True
         return False
@@ -253,6 +267,108 @@ class Window(Adw.ApplicationWindow):
             self.canvas.selected = self.app.model.add_eq(name)
         self._entry_dialog("New equalizer", "Equalizer", "Add", made)
 
+    # ------------------------------------------------------------ pinned apps
+    def add_pin_dialog(self, pos=None):
+        m = self.app.model
+        d = Adw.Dialog(title="Add an app or website", content_width=440, content_height=600)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=6,
+                      margin_bottom=12, margin_start=12, margin_end=12)
+        box.append(Gtk.Label(
+            label="Its block waits on the canvas. Wire it now and the sound goes there as soon "
+                  "as the app plays. You can also drag an app or a web link onto Skein.",
+            wrap=True, xalign=0, css_classes=["dim-label"]))
+        search = Gtk.SearchEntry(placeholder_text="Search apps, or type a website (youtube.com)")
+        box.append(search)
+        lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        box.append(Gtk.ScrolledWindow(child=lb, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        tv.set_content(box)
+        d.set_child(tv)
+        apps = pinmod.installed_apps()
+        rows = []
+
+        def pick(fn):
+            d.close()
+            key = fn()
+            if key:
+                self.canvas.selected = key
+                self.canvas.queue_draw()
+
+        def row(title, sub, icon, fn):
+            r = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(sub or ""),
+                              activatable=True, subtitle_lines=1)
+            img = Gtk.Image(pixel_size=32)
+            if isinstance(icon, Gio.Icon):
+                img.set_from_gicon(icon)
+            elif icon and icon.startswith("/"):
+                img.set_from_file(icon)
+            else:
+                img.set_from_icon_name(icon or "application-x-executable")
+            r.add_prefix(img)
+            r.connect("activated", lambda *_: pick(fn))
+            lb.append(r)
+            rows.append(r)
+
+        def fill(*_):
+            lb.remove_all()
+            rows.clear()
+            q = search.get_text().strip().lower()
+            host = pinmod.host_of_text(q)
+            if host:
+                row(f"Website: {host}", "Browser tabs on this site", "web-browser",
+                    lambda: m.add_pin(host, host=host, pos=pos))
+            for n in [n for n in m.nodes.values() if n.kind == "stream"]:
+                h = m.tabs.host_of(n.pw_id) if m.tabs else None
+                if h and (not q or q in h or q in n.title.lower()):
+                    row(h, f"Playing now in {n.app}", "web-browser",
+                        lambda n=n: m.pin_stream(n.key, site=True))
+                if not q or q in (n.app or "").lower():
+                    row(n.app or n.title, "Playing now", n.icon, lambda n=n: m.pin_stream(n.key))
+            shown = 0
+            for a in apps:
+                name = a.get_name() or ""
+                if q and q not in name.lower() and q not in (a.get_id() or "").lower():
+                    continue
+                row(name, a.get_description() or "", a.get_icon(),
+                    lambda a=a: m.add_pin(a.get_name(), match=pinmod.app_tokens(a),
+                                          icon=pinmod.icon_name(a), pos=pos))
+                shown += 1
+                if shown >= 120:
+                    break
+
+        search.connect("search-changed", fill)
+        search.connect("activate", lambda *_: rows and rows[0].emit("activated"))
+        fill()
+        d.present(self)
+        search.grab_focus()
+
+    def _on_drop(self, value, wx, wy):
+        from gi.repository import Gdk
+        m = self.app.model
+        pos = [wx, wy]
+        texts = []
+        if isinstance(value, Gdk.FileList):
+            texts = [f.get_uri() for f in value.get_files()]
+        elif isinstance(value, str):
+            texts = [t.strip() for t in value.splitlines() if t.strip() and not t.startswith("#")]
+        for t in texts:
+            info = None
+            if t.endswith(".desktop"):
+                path = Gio.File.new_for_uri(t).get_path() if "://" in t else t
+                info = (pinmod.app_from_desktop_path(path) if path and path.startswith("/")
+                        else pinmod.app_by_id(os.path.basename(t)))
+            if info:
+                self.canvas.selected = m.add_pin(info.get_name(), match=pinmod.app_tokens(info),
+                                                 icon=pinmod.icon_name(info), pos=pos)
+                return True
+            host = pinmod.host_of_text(t)
+            if host:
+                self.canvas.selected = m.add_pin(host, host=host, pos=pos)
+                return True
+        self.toast("Drop an app (from Files or the app grid) or a web link here")
+        return False
+
     def show_help(self):
         d = Adw.AlertDialog(heading="Using Skein", body=HELP, body_use_markup=True)
         d.add_response("ok", "Got it")
@@ -267,7 +383,8 @@ class Window(Adw.ApplicationWindow):
                          target, g, label=f"{name} preset on {m._t(target)}")))
                      for name, g in EQ_PRESETS.items()]
         elif kind == "canvas":
-            items = [("Add bus…", self.add_bus_dialog),
+            items = [("Add app or website…", lambda: self.add_pin_dialog(pos=list(self.canvas.to_world(x, y)))),
+                     ("Add bus…", self.add_bus_dialog),
                      ("Add equalizer…", self.add_eq_dialog),
                      ("Add virtual mic…", self.add_vmic_dialog),
                      ("Frame all", self.canvas.frame_all),
@@ -281,7 +398,18 @@ class Window(Adw.ApplicationWindow):
                 return
             if n.kind == "stream":
                 items = [("Send to default output", lambda: m.to_default(n.key)),
-                         ("Silence (unplug)", lambda: m.silence(n.key))]
+                         ("Silence (unplug)", lambda: m.silence(n.key)),
+                         (f"Keep a block for {n.app}", lambda: m.pin_stream(n.key))]
+                h = m.tabs.host_of(n.pw_id) if m.tabs else None
+                if h:
+                    items.append((f"Keep a block for {h}", lambda: m.pin_stream(n.key, site=True)))
+            elif n.kind == "app":
+                items = [("Rename…", lambda: self._entry_dialog(
+                            "Rename", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
+                         ("Unplug outputs (play normally)", lambda: m.silence(n.key))]
+                if n.follow or n.rec_follow:
+                    items.append(("Show its streams separately", lambda: m.detach_streams(n.key)))
+                items.append(("Remove block", lambda: m.delete_bus(n.key)))
             elif n.kind == "bus":
                 items = [("Rename…", lambda: self._entry_dialog(
                             "Rename bus", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
@@ -359,6 +487,11 @@ class App(Adw.Application):
         q.connect("activate", lambda *_: self.quit())
         self.add_action(q)
         self.set_accels_for_action("app.quit", ["<Control>q"])
+        # the skein-drop GNOME Shell extension calls this when an app icon from
+        # the dock / app grid is dropped on Skein: (desktop id, x, y in the surface)
+        da = Gio.SimpleAction.new("drop-app", GLib.VariantType.new("(sdd)"))
+        da.connect("activate", self._drop_app)
+        self.add_action(da)
         a = Gio.SimpleAction.new_stateful("autostart", None, GLib.Variant.new_boolean(os.path.exists(AUTOSTART)))
         a.connect("change-state", self._autostart)
         self.add_action(a)
@@ -381,6 +514,24 @@ class App(Adw.Application):
         elif os.path.exists(AUTOSTART):
             os.remove(AUTOSTART)
         action.set_state(value)
+
+    def _drop_app(self, action, param):
+        app_id, x, y = param.unpack()
+        self.do_activate()
+        info = pinmod.app_by_id(app_id)
+        if not info:
+            self.win.toast(f"Couldn't find the app {app_id}")
+            return
+        pos = None
+        if x >= 0:
+            from gi.repository import Graphene
+            tx, ty = self.win.get_surface_transform()
+            ok, pt = self.win.compute_point(self.win.canvas, Graphene.Point().init(x - tx, y - ty))
+            if ok:
+                wx, wy = self.win.canvas.to_world(pt.x, pt.y)
+                pos = [wx - 112, wy - 15]
+        self.win.canvas.selected = self.model.add_pin(info.get_name(), match=pinmod.app_tokens(info),
+                                                      icon=pinmod.icon_name(info), pos=pos)
 
     def do_command_line(self, cmd):
         args = cmd.get_arguments()[1:]

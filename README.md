@@ -57,3 +57,17 @@ Config: `~/.config/skein/config.json`.
 ## Undo
 
 Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes: wiring, buses, EQs and their bands, virtual mics, volumes, mutes, block moves and default devices. The clock button in the header shows the timeline since Skein opened; click any step to jump there. EQ blocks have Reset (back to flat) and Presets buttons.
+
+## Apps before they play
+
+Add → App or website (Shift+S) keeps a block for an app (Signal, Spotify…) or a
+website (youtube.com) even while it's silent. Wire it now; when the app or a tab
+on that site starts playing, its sound folds into the block and goes where it's
+wired. Wire a mic into the block to choose what a calling app records.
+Right-click a playing app → "Keep a block for …" does the same from a live stream.
+
+Drag a web link (the site icon in the address bar) or a .desktop file from Files
+onto Skein to add one. Dragging straight from the dock or app grid needs the
+small GNOME Shell extension in `gnome-extension/skein-drop@nick.local`
+(copy it to `~/.local/share/gnome-shell/extensions/`, enable it, log out and in).
+

@@ -179,6 +179,10 @@ class PwGraph(GObject.Object):
     def set_target(self, node_id, target_name):
         self._run("pw-metadata", str(node_id), "target.object", target_name)
 
+    def clear_target(self, node_id):
+        """Forget a stream's chosen output, so it follows the default again."""
+        self._run("pw-metadata", "-d", str(node_id), "target.object")
+
     def unlink(self, link_id):
         self._run("pw-link", "-d", str(link_id))
 

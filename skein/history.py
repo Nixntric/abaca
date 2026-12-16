@@ -14,7 +14,7 @@ from gi.repository import GLib
 
 from .pwgraph import SILENCE_NAME
 
-CFG_KEYS = ("buses", "vmics", "eqs", "routes", "positions")
+CFG_KEYS = ("buses", "vmics", "eqs", "pins", "routes", "positions")
 MAX_STEPS = 150
 
 

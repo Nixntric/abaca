@@ -10,6 +10,7 @@ import time
 from gi.repository import GLib, GObject
 
 from . import eq as eqmod
+from . import pins as pinmod
 from .history import History, undoable
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
@@ -20,6 +21,7 @@ DEFAULT_CONFIG = {
     "buses": [{"id": "bluetooth", "name": "Bluetooth", "icon": "bluetooth-active-symbolic"}],
     "vmics": [],
     "eqs": [],                # [{id, name, gains[10]}]
+    "pins": [],               # [{id, name, match[tokens], host, icon}] apps/sites kept on the canvas
     "routes": {},             # wired source/bus key -> [destination keys]
     "positions": {},
     "view": None,
@@ -29,7 +31,7 @@ DEFAULT_CONFIG = {
 class CNode:
     def __init__(self, key, kind, title, subtitle="", icon=None):
         self.key = key
-        self.kind = kind          # stream | source | bus | eq | sink | bt | vmic | recorder
+        self.kind = kind          # stream | source | bus | eq | sink | bt | vmic | recorder | app
         self.out_id = None        # eq: the node whose outputs carry the processed sound
         self.title = title
         self.subtitle = subtitle
@@ -44,22 +46,34 @@ class CNode:
         self.connecting = False
         self.is_default = False
         self.app = None
+        self.props = {}
+        self.follow = []          # app pins: the live streams folded into this block
+        self.rec_follow = []      # app pins: the app's live recordings (calls)
+        self.pin = None
 
     @property
     def has_in(self):
-        return self.kind in ("bus", "eq", "sink", "bt", "vmic", "recorder")
+        return self.kind in ("bus", "eq", "sink", "bt", "vmic", "recorder", "app")
 
     @property
     def has_out(self):
-        return self.kind in ("stream", "source", "bus", "eq", "vmic")
+        return self.kind in ("stream", "source", "bus", "eq", "vmic", "app")
 
     @property
     def saved_routes(self):
-        """Buses, EQs and mics: Skein owns their wiring and keeps it in config."""
-        return self.kind in ("bus", "eq", "source")
+        """Buses, EQs, mics and pinned apps: Skein keeps their wiring in config."""
+        return self.kind in ("bus", "eq", "source", "app")
+
+    @property
+    def live(self):
+        if self.kind == "app":
+            return bool(self.follow or self.rec_follow)
+        return self.pw_id is not None
 
     @property
     def meter_id(self):
+        if self.kind == "app":
+            return self.follow[0].pw_id if self.follow else None
         return self.out_id if self.kind == "eq" else self.pw_id
 
 
@@ -97,6 +111,10 @@ class Model(GObject.Object):
         self._eq_setter = eqmod.GainSetter()
         self._enforce_id = 0
         self._save_id = 0
+        self.detached = set()     # stream ids shown on their own, not folded into a pin
+        self.hidden = {}          # stream id -> CNode folded into a pin
+        self.follow_links = {}    # folded stream id -> {dst key: [link ids]}
+        self.rec_srcs = {}        # folded recorder id -> {src keys}
         graph.connect("changed", lambda *_: self.rebuild())
         bluez.connect("changed", lambda *_: self.rebuild())
         bluez.connect("message", lambda _b, m: self.emit("message", m))
@@ -140,7 +158,7 @@ class Model(GObject.Object):
     def virt_cfg(self, key):
         """Config entry for a bus:… or vmic:… key."""
         kind, _, vid = key.partition(":")
-        for b in self.config.get({"bus": "buses", "vmic": "vmics", "eq": "eqs"}.get(kind, ""), []):
+        for b in self.config.get({"bus": "buses", "vmic": "vmics", "eq": "eqs", "pin": "pins"}.get(kind, ""), []):
             if b["id"] == vid:
                 return b
         return None
@@ -179,6 +197,7 @@ class Model(GObject.Object):
                 c = CNode(f"stream:{n['id']}", "stream", app, p.get("media.name", ""),
                           p.get("application.icon-name") or "audio-x-generic-symbolic")
                 c.app = app
+                c.props = p
                 d = self.tabs.describe(n["id"]) if self.tabs else None
                 if d:
                     c.title, c.subtitle = d
@@ -190,6 +209,7 @@ class Model(GObject.Object):
                 c = CNode(f"rec:{n['id']}", "recorder", app, p.get("media.name", "") or "Recording",
                           p.get("application.icon-name") or "audio-input-microphone-symbolic")
                 c.app = app
+                c.props = p
             elif mc == "Audio/Source" and not p.get("node.name", "").startswith(VMIC_PREFIX):
                 desc = p.get("node.description") or name
                 low = (desc + name).lower()
@@ -293,6 +313,44 @@ class Model(GObject.Object):
             if counts[(c.kind, c.app)] > 1 and not getattr(c, "tab_named", False):
                 c.title = f"{c.app} {c.app_index}"
 
+        # pinned apps / websites: their live streams fold into the pin's block
+        hidden = {}
+        for pc in self.config["pins"]:
+            key = f"pin:{pc['id']}"
+            c = CNode(key, "app", pc["name"], "",
+                      pc.get("icon") or ("web-browser-symbolic" if pc.get("host") else "application-x-executable-symbolic"))
+            c.pin = pc
+            nodes[key] = c
+        for c in sorted(apps, key=lambda c: c.pw_id):
+            if c.pw_id in self.detached:
+                continue
+            pk = self._pin_for(c)
+            if not pk:
+                continue
+            pin = nodes[pk]
+            (pin.follow if c.kind == "stream" else pin.rec_follow).append(c)
+            hidden[c.pw_id] = c
+            del nodes[c.key]
+            by_id[c.pw_id] = pin
+        for pin in [c for c in nodes.values() if c.kind == "app"]:
+            pin.active = any(s.active for s in pin.follow + pin.rec_follow)
+            site = bool(pin.pin.get("host"))
+            if pin.follow:
+                s0 = pin.follow[0]
+                pin.volume, pin.muted = s0.volume, s0.muted
+                if len(pin.follow) > 1:
+                    pin.subtitle = f"{len(pin.follow)} streams playing"
+                elif getattr(s0, "tab_named", False):
+                    pin.subtitle = s0.title if site else "Playing: " + s0.title
+                else:
+                    pin.subtitle = "Playing" + (f": {s0.subtitle}" if s0.subtitle else "")
+            elif pin.rec_follow:
+                pin.subtitle = "Using a microphone"
+            else:
+                pin.subtitle = "Website · waiting for sound" if site else "Waiting for sound"
+        self.hidden = hidden
+        follow_links, rec_srcs = {}, {}
+
         # wires from real links
         agg = {}
         ports = {o["id"]: o for o in g.objects.values() if o.get("type", "").endswith(":Port")}
@@ -301,7 +359,7 @@ class Model(GObject.Object):
             a, b = by_id.get(info.get("output-node-id")), by_id.get(info.get("input-node-id"))
             if not a or not b or not a.has_out or not b.has_in or a is b:
                 continue
-            if a.kind == "vmic" and b.kind != "recorder":
+            if a.kind == "vmic" and b.kind not in ("recorder", "app"):
                 continue
             if a.kind == "eq" and info.get("output-node-id") != a.out_id:
                 continue   # links out of the EQ's input side (monitor) aren't wires
@@ -309,6 +367,11 @@ class Model(GObject.Object):
                 port = ports.get(info.get("output-port-id"))
                 if port and not P(port).get("port.monitor"):
                     continue
+            oid, iid = info.get("output-node-id"), info.get("input-node-id")
+            if oid in hidden:
+                follow_links.setdefault(oid, {}).setdefault(b.key, []).append(l["id"])
+            if iid in hidden:
+                rec_srcs.setdefault(iid, set()).add(a.key)
             w = agg.get((a.key, b.key))
             if not w:
                 w = agg[(a.key, b.key)] = Wire(a.key, b.key)
@@ -337,6 +400,7 @@ class Model(GObject.Object):
                 wires.append(Wire(sk, dk, dashed=True))
 
         self.nodes, self.wires = nodes, wires
+        self.follow_links, self.rec_srcs = follow_links, rec_srcs
         if self.meters:
             self.meters.sync({n.meter_id for n in nodes.values()
                               if n.meter_id is not None and n.kind != "recorder"})
@@ -388,7 +452,73 @@ class Model(GObject.Object):
             if dst and dst.pw_id is not None:
                 del self.pending[sid]
                 self._connect_stream(self.nodes.get(f"stream:{sid}"), dst, add)
+        for pin in [n for n in self.nodes.values() if n.kind == "app"]:
+            self._steer_pin(pin)
         return False
+
+    def _pin_for(self, c):
+        """Key of the pin a stream/recorder belongs to (a website pin beats an app pin)."""
+        host = self.tabs.host_of(c.pw_id) if (self.tabs and c.kind == "stream") else None
+        toks = pinmod.stream_tokens(c.props)
+        best = None
+        for p in self.config["pins"]:
+            if p.get("host"):
+                if host and pinmod.host_matches(p["host"], host):
+                    return f"pin:{p['id']}"
+            elif best is None and pinmod.tokens_match(p.get("match") or [], toks):
+                best = f"pin:{p['id']}"
+        return best
+
+    def _steer_pin(self, pin):
+        """Make the pin's live streams (and recordings) follow the pin's wiring."""
+        g = self.g
+        want = [self.nodes[d] for d in self.routes(pin.key)
+                if d in self.nodes and self.nodes[d].pw_id is not None]
+        if want:
+            wk = {d.key for d in want}
+            mains = [d for d in want if d.kind != "vmic"]
+            for s in pin.follow:
+                have = self.follow_links.get(s.pw_id, {})
+                cur = self._owned_target(s)
+                # the output WirePlumber keeps it on: the first wired output, unless it
+                # is already on one of them (only virtual mics wired: leave it be)
+                keep = mains[0].name if mains and cur not in {d.name for d in mains} else cur
+                keep_key = next((k for k in have if self.nodes.get(k) and self.nodes[k].name == keep), None)
+                goal = wk | ({keep_key} if keep_key and not mains else set())
+                if keep == cur and set(have) == goal:
+                    continue
+                self._recheck_soon()
+                if not self._try(("pin", s.pw_id), 0.8):
+                    continue
+                # leave the link to the current output alone: WirePlumber moves it
+                # (removing it ourselves can leave the app linked nowhere)
+                for dk, lids in have.items():
+                    dn = self.nodes.get(dk)
+                    if dk not in wk and dn and dn.name != cur:
+                        for lid in lids:
+                            g.unlink(lid)
+                if keep != cur:
+                    g.set_target(s.pw_id, keep)
+                for d in want:
+                    if d.name != keep and d.key not in have:
+                        g.link_nodes(s.pw_id, d.pw_id)
+        mic = next((k for k, ds in self.config["routes"].items() if pin.key in ds), None)
+        mn = self.nodes.get(mic) if mic else None
+        if mn and mn.pw_id is not None:
+            for r in pin.rec_follow:
+                if mic not in self.rec_srcs.get(r.pw_id, set()):
+                    self._recheck_soon()
+                    if self._try(("pinrec", r.pw_id), 2):
+                        g.set_target(r.pw_id, mn.name)
+
+    def _recheck_soon(self):
+        """PipeWire may not report anything after our change: look again shortly."""
+        if not getattr(self, "_recheck_id", 0):
+            def go():
+                self._recheck_id = 0
+                self._schedule_enforce()
+                return False
+            self._recheck_id = GLib.timeout_add(900, go)
 
     # ------------------------------------------------------------ helpers
     def wires_from(self, key, solid=True):
@@ -421,8 +551,8 @@ class Model(GObject.Object):
     def can_link(src, dst):
         if not src or not dst or src is dst or not src.has_out or not dst.has_in:
             return False
-        if dst.kind == "recorder":
-            return src.kind in ("source", "vmic")
+        if dst.kind in ("recorder", "app"):
+            return src.kind in ("source", "vmic")      # which mic the app records from
         return src.kind != "vmic"
 
     def wire(self, src_key, dst_key, add=False):
@@ -434,6 +564,33 @@ class Model(GObject.Object):
             if src.pw_id is not None and dst.pw_id is not None:
                 self.g.set_target(dst.pw_id, src.name)
                 self.emit("message", f"{dst.title} now records from {src.title}")
+            return
+        if dst.kind == "app":
+            # one mic per app: it records from the mic wired into its block
+            for k, ds in self.config["routes"].items():
+                if dst_key in ds and k != src_key:
+                    ds.remove(dst_key)
+            r = self.config["routes"].setdefault(src_key, [])
+            if dst_key not in r:
+                r.append(dst_key)
+            for rec in dst.rec_follow:
+                self._attempts.pop(("pinrec", rec.pw_id), None)
+            self.save()
+            self.rebuild()
+            return
+        if src.kind == "app":
+            r = self.config["routes"].setdefault(src_key, [])
+            if add or dst.kind == "vmic":
+                if dst_key not in r:
+                    r.append(dst_key)
+            else:   # a plain drag moves the app, like dragging a live app's wire
+                r[:] = [d for d in r if d.startswith("vmic:")] + [dst_key]
+            for st in src.follow:
+                self._attempts.pop(("pin", st.pw_id), None)
+            self.save()
+            if dst.kind == "bt" and not dst.connected:
+                self.bt.connect_device(dst.mac)
+            self.rebuild()
             return
         if src.saved_routes:
             if self._bus_reaches(dst_key, src_key):
@@ -487,6 +644,28 @@ class Model(GObject.Object):
         if dst.kind == "recorder":
             self.emit("message", f"To change what {dst.title} hears, drag its wire to another mic.")
             return
+        if dst.kind == "app":
+            ds = self.config["routes"].get(src_key, [])
+            if dst_key in ds:
+                ds.remove(dst_key)
+                self.save()
+            self.rebuild()
+            return
+        if src.kind == "app":
+            r = self.config["routes"].get(src_key, [])
+            if dst_key in r:
+                r.remove(dst_key)
+                self.save()
+            for st in src.follow:
+                self._attempts.pop(("pin", st.pw_id), None)
+                if not r:
+                    self.g.clear_target(st.pw_id)    # no wires: back to the normal output
+                elif dst.name != self._owned_target(st):
+                    # extra links go now; the main one is moved by WirePlumber
+                    for lid in self.follow_links.get(st.pw_id, {}).get(dst_key, []):
+                        self.g.unlink(lid)
+            self.rebuild()
+            return
         if src.saved_routes:
             routes = self.routes(src.key)
             if dst_key in routes:
@@ -524,6 +703,20 @@ class Model(GObject.Object):
         if not src or not old or not new or not self.can_link(src, new):
             return
         if old.kind == "recorder" or new.kind == "recorder":
+            self.wire(src_key, new_key)
+            return
+        if src.kind == "app":
+            r = self.config["routes"].setdefault(src_key, [])
+            r[:] = list(dict.fromkeys(new_key if d == old_key else d for d in r))
+            if new_key not in r:
+                r.append(new_key)
+            for st in src.follow:
+                self._attempts.pop(("pin", st.pw_id), None)
+            self.save()
+            self.rebuild()
+            return
+        if old.kind == "app" or new.kind == "app":
+            self.disconnect(src_key, old_key)
             self.wire(src_key, new_key)
             return
         if src.saved_routes:
@@ -641,7 +834,7 @@ class Model(GObject.Object):
     def delete_bus(self, key):
         """Delete a bus or virtual mic."""
         kind, _, vid = key.partition(":")
-        lst = {"bus": "buses", "vmic": "vmics", "eq": "eqs"}[kind]
+        lst = {"bus": "buses", "vmic": "vmics", "eq": "eqs", "pin": "pins"}[kind]
         # apps playing into it follow its first output, so deleting a bus or EQ
         # never sends their sound somewhere unexpected (like the default speaker)
         if kind in ("bus", "eq"):
@@ -668,6 +861,51 @@ class Model(GObject.Object):
             self.g.destroy(n.pw_id)
         self.rebuild()
 
+    def add_pin(self, name, match=None, host=None, icon=None, routes=None, pos=None):
+        """Keep a block for an app (by name tokens) or a website (by hostname)."""
+        match = sorted(set(match or []))
+        for p in self.config["pins"]:
+            if (host and p.get("host") == host) or (not host and not p.get("host") and set(p.get("match") or []) & set(match)):
+                self.emit("message", f"{p['name']} already has a block")
+                return f"pin:{p['id']}"
+        base = _slug(host or name)
+        pid, i = base, 2
+        while self.virt_cfg(f"pin:{pid}"):
+            pid, i = f"{base}-{i}", i + 1
+        self.config["pins"].append({"id": pid, "name": name, "match": match, "host": host, "icon": icon})
+        key = f"pin:{pid}"
+        if routes:
+            self.config["routes"][key] = list(routes)
+        if pos:
+            self.config["positions"][key] = list(pos)
+        self.save()
+        self.rebuild()
+        return key
+
+    def pin_stream(self, key, site=False):
+        """Make a block for a live app (or its website) that keeps its current wiring."""
+        n = self.nodes.get(key)
+        if not n or n.kind != "stream":
+            return None
+        routes = [w.dst for w in self.wires_from(key) if w.dst.split(":")[0] in ("sink", "bt", "bus", "eq", "vmic")]
+        x = None
+        if site:
+            host = self.tabs.host_of(n.pw_id) if self.tabs else None
+            if not host:
+                return None
+            x = self.add_pin(host, host=host, routes=routes)
+        else:
+            p = n.props
+            x = self.add_pin(p.get("application.name") or n.app or n.title, match=pinmod.stream_tokens(p),
+                             icon=p.get("application.icon-name"), routes=routes)
+        return x
+
+    def detach_streams(self, key):
+        n = self.nodes.get(key)
+        if n and n.kind == "app":
+            self.detached |= {s.pw_id for s in n.follow + n.rec_follow}
+            self.rebuild()
+
     def _remove_virtual(self, key):
         """Tear down a bus / virtual mic / EQ's PipeWire side (no config change)."""
         kind, _, vid = key.partition(":")
@@ -690,6 +928,12 @@ class Model(GObject.Object):
 
     def set_volume(self, key, v):
         n = self.nodes.get(key)
+        if n and n.kind == "app":
+            for st in n.follow:
+                self.g.set_volume(st.pw_id, v)
+            n.volume = v
+            self.emit("changed")
+            return
         if n and n.pw_id is not None:
             n.volume = v
             self.g.set_volume(n.pw_id, v)
@@ -697,6 +941,11 @@ class Model(GObject.Object):
 
     def toggle_mute(self, key):
         n = self.nodes.get(key)
+        if n and n.kind == "app":
+            for st in n.follow:
+                if st.muted == n.muted:
+                    self.g.toggle_mute(st.pw_id)
+            return
         if n and n.pw_id is not None:
             self.g.toggle_mute(n.pw_id)
 
@@ -722,7 +971,9 @@ _UNDOABLE = {
     "add_vmic": lambda m, name: f"Add virtual mic “{name.strip() or 'Virtual mic'}”",
     "add_eq": lambda m, name: f"Add equalizer “{name.strip() or 'Equalizer'}”",
     "rename_bus": lambda m, k, name: f"Rename {m._t(k)} to “{name.strip()}”",
-    "delete_bus": lambda m, k: f"Delete {m._t(k)}",
+    "delete_bus": lambda m, k: f"{'Remove' if k.startswith('pin:') else 'Delete'} {m._t(k)}",
+    "add_pin": lambda m, name, **kw: f"Add block for {name}",
+    "pin_stream": lambda m, k, site=False: f"Keep a block for {m._t(k)}",
     "make_default": lambda m, k: f"Make {m._t(k)} the default",
     "toggle_mute": lambda m, k: f"{'Unmute' if m.nodes.get(k) and m.nodes[k].muted else 'Mute'} {m._t(k)}",
     "set_eq_preset": lambda m, k, gains, label=None: label or f"EQ preset on {m._t(k)}",

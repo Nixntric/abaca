@@ -3,7 +3,7 @@
 import math
 import time
 
-from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango
 
 from .eq import LABELS as EQ_LABELS, MAX_DB as EQ_MAX
 
@@ -27,10 +27,11 @@ def eq_buttons():
 
 def node_h(n):
     return H + (EQ_H if n.kind == "eq" else 0)
-COLS = {"stream": 40, "source": 40, "bus": 400, "eq": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
+COLS = {"app": 40, "stream": 40, "source": 40, "bus": 400, "eq": 400, "sink": 760, "bt": 760, "vmic": 760, "recorder": 1120}
 
 HEADER_COL = {
     "stream": (0.16, 0.42, 0.37),
+    "app": (0.16, 0.42, 0.37),
     "bus": (0.36, 0.25, 0.55),
     "sink": (0.55, 0.30, 0.19),
     "bt": (0.18, 0.35, 0.58),
@@ -275,6 +276,13 @@ class Canvas(Gtk.Widget):
         z.connect("scale-changed", self._zoom_changed)
         self.add_controller(z)
 
+        # drop an app (.desktop file) or a web link to keep a block for it
+        self.on_drop = None          # callback(value, wx, wy) -> bool
+        drop = Gtk.DropTarget.new(GObject.TYPE_NONE, Gdk.DragAction.COPY | Gdk.DragAction.LINK | Gdk.DragAction.MOVE)
+        drop.set_gtypes([Gdk.FileList, GObject.TYPE_STRING])
+        drop.connect("drop", self._on_drop)
+        self.add_controller(drop)
+
         self._tick = self.add_tick_callback(self._on_tick)
 
     # ------------------------------------------------------------ geometry
@@ -315,7 +323,7 @@ class Canvas(Gtk.Widget):
             self.pos(n)
 
     def ordered_nodes(self):
-        order = {"stream": 0, "source": 1, "bus": 2, "eq": 2, "sink": 3, "bt": 4, "vmic": 5, "recorder": 6}
+        order = {"app": 0, "stream": 0, "source": 1, "bus": 2, "eq": 2, "sink": 3, "bt": 4, "vmic": 5, "recorder": 6}
         return sorted(self.m.nodes.values(), key=lambda n: (order[n.kind], n.pw_id is None, n.pw_id or 0, n.key))
 
     def sock(self, n, side):
@@ -574,7 +582,7 @@ class Canvas(Gtk.Widget):
         src = d["from"]
         if d["side"] == "in":
             if tgt:
-                self.m.wire(tgt.key, src.key, add=d["shift"] or tgt.saved_routes)
+                self.m.wire(tgt.key, src.key, add=d["shift"] or (tgt.saved_routes and tgt.kind != "app"))
             return
         pick = d.get("pickup")
         if pick:
@@ -584,7 +592,7 @@ class Canvas(Gtk.Widget):
                 self.m.reroute(pick.src, pick.dst, tgt.key)
             return
         if tgt:
-            self.m.wire(src.key, tgt.key, add=d["shift"] or src.saved_routes)
+            self.m.wire(src.key, tgt.key, add=d["shift"] or (src.saved_routes and src.kind != "app"))
 
     def _apply_cut(self, pts):
         if len(pts) < 2:
@@ -695,11 +703,26 @@ class Canvas(Gtk.Widget):
         return True
 
     # ------------------------------------------------------------ drawing
+    def _on_drop(self, target, value, x, y):
+        if not self.on_drop:
+            return False
+        wx, wy = self.to_world(x, y)
+        return bool(self.on_drop(value, wx - W / 2, wy - 15))
+
     def _icon(self, name, px):
         key = (name, px)
+        if key not in self._icons and name and name.startswith("/"):
+            try:
+                self._icons[key] = Gtk.IconPaintable.new_for_file(Gio.File.new_for_path(name), px,
+                                                                 self.get_scale_factor())
+            except Exception:
+                self._icons[key] = None
+            return self._icons[key]
         if key not in self._icons:
             theme = Gtk.IconTheme.get_for_display(self.get_display())
-            names = [name, "audio-x-generic-symbolic"]
+            # (with a fallback list GTK may pick the symbolic fallback over a
+            # full-colour app icon, so only fall back when the name is missing)
+            names = [name] if name and theme.has_icon(name) else ["audio-x-generic-symbolic"]
             self._icons[key] = theme.lookup_icon(names[0], names[1:], px, self.get_scale_factor(),
                                                  Gtk.TextDirection.NONE, 0)
         return self._icons[key]
@@ -827,7 +850,7 @@ class Canvas(Gtk.Widget):
 
     def _draw_node(self, cr, n):
         x, y = self.pos(n)
-        dim = n.pw_id is None
+        dim = not n.live
         sel = self.selected == n.key
         drag = self.drag
         target = drag and drag.get("mode") == "wire" and drag.get("target") is n
