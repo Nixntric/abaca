@@ -24,6 +24,11 @@ _GENERIC_EXEC = {"env", "sh", "bash", "flatpak", "snap", "python", "python3", "g
                  "gapplication", "sudo", "pkexec", "dbus-launch", "java", "electron", "mono"}
 
 
+# names shared by many unrelated apps: never used to recognise one
+GENERIC_TOKENS = {"electron", "chromium", "chrome", "python", "python3", "java", "mono", "wine",
+                  "pipewire", "pulseaudio", "alsa", "gst", "gstreamer", "playback"}
+
+
 def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 

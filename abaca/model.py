@@ -142,6 +142,8 @@ class Model(GObject.Object):
             cfg["routes"].setdefault(f"bus:{bid}", []).extend(dsts)
         # hidden (memory-only) blocks from before 1.3 become plain memory
         for pc in list(cfg["pins"]):
+            if pc.get("match"):
+                pc["match"] = [t for t in pc["match"] if t not in pinmod.GENERIC_TOKENS]
             ident = f"site:{pc['host']}" if pc.get("host") else "app:" + pinmod.norm(pc["name"])
             r = cfg["routes"].get(f"pin:{pc['id']}")
             if r:
@@ -523,7 +525,7 @@ class Model(GObject.Object):
                 # the tab turned out to be (or navigated to) another site
                 log(f"blocks           stream {c.pw_id} leaves {pk}: now {ident}")
                 del self.assign[c.pw_id]
-            toks = pinmod.stream_tokens(c.props or {})
+            toks = pinmod.stream_tokens(c.props or {}) - pinmod.GENERIC_TOKENS
             taken = set(self.assign.values())
             cands = [f"pin:{p['id']}" for p in self.config["pins"]
                      if (pinmod.host_matches(p["host"], host) if p.get("host") and host
