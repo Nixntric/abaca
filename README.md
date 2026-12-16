@@ -53,3 +53,7 @@ Needs: PipeWire + WirePlumber (`pw-dump`, `pw-link`, `pw-metadata`, `pw-cli`,
 `wpctl`), BlueZ, Python 3 with PyGObject, GTK 4 and libadwaita. No other deps.
 
 Config: `~/.config/skein/config.json`.
+
+## Undo
+
+Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes: wiring, buses, EQs and their bands, virtual mics, volumes, mutes, block moves and default devices. The clock button in the header shows the timeline since Skein opened; click any step to jump there. EQ blocks have Reset (back to flat) and Presets buttons.
