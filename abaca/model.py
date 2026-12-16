@@ -14,6 +14,7 @@ from . import pins as pinmod
 from .history import History, undoable
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
+OUT_KINDS = ("sink", "bt", "bus", "eq", "vmic")
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "abaca")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
@@ -111,6 +112,8 @@ class Model(GObject.Object):
         self._eq_setter = eqmod.GainSetter()
         self._enforce_id = 0
         self._save_id = 0
+        self._no_remember = False
+        self._warned_browser = False
         self.detached = set()     # stream ids shown on their own, not folded into a pin
         self.hidden = {}          # stream id -> CNode folded into a pin
         self.follow_links = {}    # folded stream id -> {dst key: [link ids]}
@@ -608,14 +611,57 @@ class Model(GObject.Object):
         # a stream
         if src.pw_id is None:
             return
+        cur = self._stream_outs(src_key)
+        if add or dst.kind == "vmic":
+            routes = cur + [dst_key]
+        else:
+            routes = [d for d in cur if d.startswith("vmic:")] + [dst_key]
         if dst.pw_id is None:
             if dst.kind == "bt":
                 self.pending[src.pw_id] = (dst_key, add, time.time())
                 self.bt.connect_device(dst.mac)
                 self.emit("message", f"Connecting to {dst.title}…")
                 self.rebuild()
+                self._remember(src, routes)
             return
         self._connect_stream(src, dst, add)
+        self._remember(src, routes)
+
+    def _stream_outs(self, key):
+        return list(dict.fromkeys(w.dst for w in self.wires_from(key) if w.dst.split(":")[0] in OUT_KINDS))
+
+    def _remember(self, src, routes):
+        """Wiring a live stream by hand is remembered: Abaca turns it into a block
+        for its website (browser tabs) or its app, so the next time it plays it goes
+        to the same place. Removing the block forgets it."""
+        if self._no_remember or src.kind != "stream" or src.pw_id in self.detached:
+            return
+        routes = list(dict.fromkeys(routes))
+        if not routes:
+            return
+        p = src.props or {}
+        host = self.tabs.host_of(src.pw_id) if self.tabs else None
+        if not host and self.tabs and self.tabs.is_browser(p):
+            # without the browser extension every tab is just "Brave": remembering
+            # that would send the whole browser there
+            if not self._warned_browser:
+                self._warned_browser = True
+                self.emit("message", "Abaca can't tell which website this is, so it won't remember it. "
+                                     "Add the Abaca browser extension to fix that.")
+            return
+        if host:
+            key = self.add_pin(host, host=host, routes=routes)
+        else:
+            key = self.add_pin(p.get("application.name") or src.app or src.title,
+                               match=pinmod.stream_tokens(p), icon=p.get("application.icon-name"),
+                               routes=routes)
+        if key:
+            self.config["routes"][key] = routes
+            self.save()
+            self._attempts.pop(("pin", src.pw_id), None)
+            self.rebuild()
+            where = ", ".join(self._t(d) for d in routes)
+            self.emit("message", f"Remembered: {self._t(key)} plays on {where}")
 
     def _connect_stream(self, src, dst, add):
         if not src or src.pw_id is None or dst.pw_id is None:
@@ -726,6 +772,18 @@ class Model(GObject.Object):
             self.disconnect(src_key, old_key)
             self.wire(src_key, new_key, add=True)
             return
+        if src.kind == "stream":
+            routes = [new_key if d == old_key else d for d in self._stream_outs(src_key)]
+            self._no_remember = True
+            try:
+                self._reroute_stream(src, old, new)
+            finally:
+                self._no_remember = False
+            self._remember(src, routes + [new_key])
+            return
+
+    def _reroute_stream(self, src, old, new):
+        src_key, old_key, new_key = src.key, old.key, new.key
         others = [w for w in self.wires_from(src_key) if w.dst != old_key]
         if old.kind == "vmic" or new.kind == "vmic":
             self.disconnect(src_key, old_key)
