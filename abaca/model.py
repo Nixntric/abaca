@@ -660,8 +660,6 @@ class Model(GObject.Object):
             self.save()
             self._attempts.pop(("pin", src.pw_id), None)
             self.rebuild()
-            where = ", ".join(self._t(d) for d in routes)
-            self.emit("message", f"Remembered: {self._t(key)} plays on {where}")
 
     def _connect_stream(self, src, dst, add):
         if not src or src.pw_id is None or dst.pw_id is None:
