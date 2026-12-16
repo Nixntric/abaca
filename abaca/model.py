@@ -114,9 +114,10 @@ class Model(GObject.Object):
         self._save_id = 0
         self._no_remember = False
         self._warned_browser = False
-        self.detached = set()     # stream ids shown on their own, not folded into a pin
-        self.hidden = {}          # stream id -> CNode folded into a pin
-        self.follow_links = {}    # folded stream id -> {dst key: [link ids]}
+        self.settled = set()      # remembered streams already placed: not steered again
+        self.pins = {}            # pin key -> CNode (on the canvas only while idle)
+        self.hidden = {}          # stream id -> live stream/recorder of a remembered app
+        self.follow_links = {}    # remembered stream id -> {dst key: [link ids]}
         self.rec_srcs = {}        # folded recorder id -> {src keys}
         graph.connect("changed", lambda *_: self.rebuild())
         bluez.connect("changed", lambda *_: self.rebuild())
@@ -316,41 +317,32 @@ class Model(GObject.Object):
             if counts[(c.kind, c.app)] > 1 and not getattr(c, "tab_named", False):
                 c.title = f"{c.app} {c.app_index}"
 
-        # pinned apps / websites: their live streams fold into the pin's block
+        # remembered apps / websites. Every live stream keeps its own block (never
+        # grouped); it just starts out wired where its app/site was last put. The
+        # remembered block itself only shows while nothing of it is playing, and
+        # deleting it only takes it off the canvas: the memory stays.
         hidden = {}
+        pins = {}
         for pc in self.config["pins"]:
             key = f"pin:{pc['id']}"
             c = CNode(key, "app", pc["name"], "",
                       pc.get("icon") or ("web-browser-symbolic" if pc.get("host") else "application-x-executable-symbolic"))
             c.pin = pc
-            nodes[key] = c
+            pins[key] = c
         for c in sorted(apps, key=lambda c: c.pw_id):
-            if c.pw_id in self.detached:
-                continue
             pk = self._pin_for(c)
             if not pk:
                 continue
-            pin = nodes[pk]
+            c.pin_key = pk
+            pin = pins[pk]
             (pin.follow if c.kind == "stream" else pin.rec_follow).append(c)
             hidden[c.pw_id] = c
-            del nodes[c.key]
-            by_id[c.pw_id] = pin
-        for pin in [c for c in nodes.values() if c.kind == "app"]:
-            pin.active = any(s.active for s in pin.follow + pin.rec_follow)
-            site = bool(pin.pin.get("host"))
-            if pin.follow:
-                s0 = pin.follow[0]
-                pin.volume, pin.muted = s0.volume, s0.muted
-                if len(pin.follow) > 1:
-                    pin.subtitle = f"{len(pin.follow)} streams playing"
-                elif getattr(s0, "tab_named", False):
-                    pin.subtitle = s0.title if site else "Playing: " + s0.title
-                else:
-                    pin.subtitle = "Playing" + (f": {s0.subtitle}" if s0.subtitle else "")
-            elif pin.rec_follow:
-                pin.subtitle = "Using a microphone"
-            else:
-                pin.subtitle = "Website · waiting for sound" if site else "Waiting for sound"
+        for key, pin in pins.items():
+            if not (pin.follow or pin.rec_follow or pin.pin.get("hidden")):
+                pin.subtitle = "Website · waiting for sound" if pin.pin.get("host") else "Waiting for sound"
+                nodes[key] = pin
+        self.settled &= {c.pw_id for c in apps}
+        self.pins = pins
         self.hidden = hidden
         follow_links, rec_srcs = {}, {}
 
@@ -455,7 +447,7 @@ class Model(GObject.Object):
             if dst and dst.pw_id is not None:
                 del self.pending[sid]
                 self._connect_stream(self.nodes.get(f"stream:{sid}"), dst, add)
-        for pin in [n for n in self.nodes.values() if n.kind == "app"]:
+        for pin in self.pins.values():
             self._steer_pin(pin)
         return False
 
@@ -481,6 +473,8 @@ class Model(GObject.Object):
             wk = {d.key for d in want}
             mains = [d for d in want if d.kind != "vmic"]
             for s in pin.follow:
+                if s.pw_id in self.settled:
+                    continue   # placed once; after that its wiring is the user's
                 have = self.follow_links.get(s.pw_id, {})
                 cur = self._owned_target(s)
                 # the output WirePlumber keeps it on: the first wired output, unless it
@@ -489,6 +483,7 @@ class Model(GObject.Object):
                 keep_key = next((k for k in have if self.nodes.get(k) and self.nodes[k].name == keep), None)
                 goal = wk | ({keep_key} if keep_key and not mains else set())
                 if keep == cur and set(have) == goal:
+                    self.settled.add(s.pw_id)
                     continue
                 self._recheck_soon()
                 if not self._try(("pin", s.pw_id), 0.8):
@@ -567,6 +562,15 @@ class Model(GObject.Object):
             if src.pw_id is not None and dst.pw_id is not None:
                 self.g.set_target(dst.pw_id, src.name)
                 self.emit("message", f"{dst.title} now records from {src.title}")
+                pk = getattr(dst, "pin_key", None)
+                if pk and self.virt_cfg(pk):   # remembered app: keep this mic for next time
+                    for k, ds in self.config["routes"].items():
+                        if pk in ds and k != src_key:
+                            ds.remove(pk)
+                    r = self.config["routes"].setdefault(src_key, [])
+                    if pk not in r:
+                        r.append(pk)
+                    self.save()
             return
         if dst.kind == "app":
             # one mic per app: it records from the mic wired into its block
@@ -634,10 +638,17 @@ class Model(GObject.Object):
         """Wiring a live stream by hand is remembered: Abaca turns it into a block
         for its website (browser tabs) or its app, so the next time it plays it goes
         to the same place. Removing the block forgets it."""
-        if self._no_remember or src.kind != "stream" or src.pw_id in self.detached:
+        if self._no_remember or src.kind != "stream":
             return
         routes = list(dict.fromkeys(routes))
         if not routes:
+            return
+        self.settled.add(src.pw_id)
+        pk = getattr(src, "pin_key", None)
+        if pk and self.virt_cfg(pk):
+            self.config["routes"][pk] = routes
+            self.save()
+            self.rebuild()
             return
         p = src.props or {}
         host = self.tabs.host_of(src.pw_id) if self.tabs else None
@@ -658,7 +669,6 @@ class Model(GObject.Object):
         if key:
             self.config["routes"][key] = routes
             self.save()
-            self._attempts.pop(("pin", src.pw_id), None)
             self.rebuild()
 
     def _connect_stream(self, src, dst, add):
@@ -886,9 +896,16 @@ class Model(GObject.Object):
             self.save()
             self.rebuild()
 
-    def delete_bus(self, key):
-        """Delete a bus or virtual mic."""
+    def delete_bus(self, key, forget=False):
+        """Delete a bus, EQ or virtual mic; take a remembered app's block off the canvas."""
         kind, _, vid = key.partition(":")
+        if kind == "pin" and not forget:
+            pc = self.virt_cfg(key)
+            if pc:
+                pc["hidden"] = True
+                self.save()
+                self.rebuild()
+            return
         lst = {"bus": "buses", "vmic": "vmics", "eq": "eqs", "pin": "pins"}[kind]
         # apps playing into it follow its first output, so deleting a bus or EQ
         # never sends their sound somewhere unexpected (like the default speaker)
@@ -921,7 +938,11 @@ class Model(GObject.Object):
         match = sorted(set(match or []))
         for p in self.config["pins"]:
             if (host and p.get("host") == host) or (not host and not p.get("host") and set(p.get("match") or []) & set(match)):
-                self.emit("message", f"{p['name']} already has a block")
+                if p.pop("hidden", None):
+                    self.save()
+                    self.rebuild()
+                else:
+                    self.emit("message", f"{p['name']} already has a block")
                 return f"pin:{p['id']}"
         base = _slug(host or name)
         pid, i = base, 2
@@ -955,11 +976,10 @@ class Model(GObject.Object):
                              icon=p.get("application.icon-name"), routes=routes)
         return x
 
-    def detach_streams(self, key):
-        n = self.nodes.get(key)
-        if n and n.kind == "app":
-            self.detached |= {s.pw_id for s in n.follow + n.rec_follow}
-            self.rebuild()
+    def forget_pin(self, key):
+        """Really forget a remembered app/site (deleting its block only hides it)."""
+        if self.virt_cfg(key):
+            self.delete_bus(key, forget=True)
 
     def _remove_virtual(self, key):
         """Tear down a bus / virtual mic / EQ's PipeWire side (no config change)."""
@@ -972,7 +992,7 @@ class Model(GObject.Object):
             self.g.destroy(n.pw_id)
 
     def _t(self, key):
-        n = self.nodes.get(key)
+        n = self.nodes.get(key) or self.pins.get(key)
         return n.title if n else key.partition(":")[2]
 
     def make_default(self, key):
@@ -1029,6 +1049,7 @@ _UNDOABLE = {
     "delete_bus": lambda m, k: f"{'Remove' if k.startswith('pin:') else 'Delete'} {m._t(k)}",
     "add_pin": lambda m, name, **kw: f"Add block for {name}",
     "pin_stream": lambda m, k, site=False: f"Keep a block for {m._t(k)}",
+    "forget_pin": lambda m, k: f"Forget where {m._t(k)} plays",
     "make_default": lambda m, k: f"Make {m._t(k)} the default",
     "toggle_mute": lambda m, k: f"{'Unmute' if m.nodes.get(k) and m.nodes[k].muted else 'Mute'} {m._t(k)}",
     "set_eq_preset": lambda m, k, gains, label=None: label or f"EQ preset on {m._t(k)}",

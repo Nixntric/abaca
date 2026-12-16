@@ -64,9 +64,13 @@ Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes: wiring, buses, EQs and their ban
 
 Add → App or website (Shift+S) keeps a block for an app (Signal, Spotify…) or a
 website (youtube.com) even while it's silent. Wire it now; when the app or a tab
-on that site starts playing, its sound folds into the block and goes where it's
-wired. Wire a mic into the block to choose what a calling app records.
-Right-click a playing app → "Keep a block for …" does the same from a live stream.
+on that site starts playing, it gets its own block, wired where the block was
+(two tabs on the same site are two blocks, never grouped). Wire a mic into the
+block to choose what a calling app records.
+
+Abaca remembers by itself: drag a playing app or tab somewhere and that's where
+it plays next time. Deleting the block only takes it off the canvas; to really
+forget, right-click a playing tab → "Forget where … plays".
 
 Drag a web link (the site icon in the address bar) or a .desktop file from Files
 onto Abaca to add one. Dragging straight from the dock or app grid needs the

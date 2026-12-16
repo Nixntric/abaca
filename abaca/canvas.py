@@ -305,6 +305,9 @@ class Canvas(Gtk.Widget):
         # find a free spot in the node's column
         x = COLS[n.kind]
         y = {"bus": 150, "eq": 150, "source": 330}.get(n.kind, 40)
+        home = self.m.config["positions"].get(getattr(n, "pin_key", None) or "")
+        if home:   # a remembered app/site opens where its block was
+            x, y = home
         others = [(*self.pos(o), node_h(o)) for o in self.m.nodes.values()
                   if o is not n and (self.pos_key(o) in self.m.config["positions"] or self.pos_key(o) in self.auto_pos)]
         while any(abs(ox - x) < W and oy - node_h(n) - 16 < y < oy + oh + 16 for ox, oy, oh in others):

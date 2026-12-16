@@ -57,9 +57,10 @@ backwards from its socket to a mic, to switch what it records.
 <b>Apps before they play</b>
 Add → App or website (Shift+S), or drag an app from Files / a link from the \
 browser onto Abaca, to keep a block for it. Wire it now: when the app (or a \
-tab on that website) starts playing, its sound folds into that block and goes \
-where it's wired. Wire a mic into the block to choose what a calling app \
-(Signal, Discord…) records. Right-click a playing app → Keep a block for it.
+tab on that website) starts playing, it gets its own block wired the same way \
+(never grouped). Wire a mic into the block to choose what a calling app \
+(Signal, Discord…) records. Wiring a playing app is remembered for next time; \
+deleting its block keeps that, right-click → Forget undoes it.
 
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
@@ -398,18 +399,21 @@ class Window(Adw.ApplicationWindow):
                 return
             if n.kind == "stream":
                 items = [("Send to default output", lambda: m.to_default(n.key)),
-                         ("Silence (unplug)", lambda: m.silence(n.key)),
-                         (f"Keep a block for {n.app}", lambda: m.pin_stream(n.key))]
-                h = m.tabs.host_of(n.pw_id) if m.tabs else None
-                if h:
-                    items.append((f"Keep a block for {h}", lambda: m.pin_stream(n.key, site=True)))
+                         ("Silence (unplug)", lambda: m.silence(n.key))]
+                pk = getattr(n, "pin_key", None)
+                if pk:
+                    items.append((f"Forget where {m._t(pk)} plays", lambda: m.forget_pin(pk)))
+                else:
+                    items.append((f"Keep a block for {n.app}", lambda: m.pin_stream(n.key)))
+                    h = m.tabs.host_of(n.pw_id) if m.tabs else None
+                    if h:
+                        items.append((f"Keep a block for {h}", lambda: m.pin_stream(n.key, site=True)))
             elif n.kind == "app":
                 items = [("Rename…", lambda: self._entry_dialog(
                             "Rename", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                          ("Unplug outputs (play normally)", lambda: m.silence(n.key))]
-                if n.follow or n.rec_follow:
-                    items.append(("Show its streams separately", lambda: m.detach_streams(n.key)))
-                items.append(("Remove block", lambda: m.delete_bus(n.key)))
+                items += [("Remove block (keeps where it plays)", lambda: m.delete_bus(n.key)),
+                          (f"Forget where {n.title} plays", lambda: m.forget_pin(n.key))]
             elif n.kind == "bus":
                 items = [("Rename…", lambda: self._entry_dialog(
                             "Rename bus", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
