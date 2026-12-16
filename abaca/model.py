@@ -120,6 +120,7 @@ class Model(GObject.Object):
         self._seen_apps = {}
         self.assign = {}          # live stream id -> the block (pin key) it plays in
         self._index = {}          # stream id -> ((kind, app), number), stable while it lives
+        self._vol_applied = set()  # stream ids that got their app block's saved volume
         self.pins = {}            # pin key -> CNode
         self.hidden = {}          # stream id -> live stream/recorder of a remembered app
         self.follow_links = {}    # remembered stream id -> {dst key: [link ids]}
@@ -376,10 +377,24 @@ class Model(GObject.Object):
             del nodes[c.key]
             by_id[c.pw_id] = pin
         now = time.time()
+        self._vol_applied &= {c.pw_id for c in apps}
         for pin in pins.values():
             if pin.pin.get("temp") and (pin.follow or pin.rec_follow):
                 pin.pin["seen"] = now       # the timeout counts from when it stops
             pin.active = any(x.active for x in pin.follow + pin.rec_follow)
+            # the block's own volume/mute (set even while idle) is given to
+            # each stream that joins it
+            pvol, pmute = pin.pin.get("volume"), bool(pin.pin.get("muted"))
+            for s in pin.follow:
+                if s.pw_id in self._vol_applied or s.volume is None:
+                    continue
+                self._vol_applied.add(s.pw_id)
+                if pvol is not None and abs(s.volume - pvol) > 0.005:
+                    g.set_volume(s.pw_id, pvol)
+                    s.volume = pvol
+                if "muted" in pin.pin and bool(s.muted) != pmute:
+                    g.set_mute(s.pw_id, pmute)
+                    s.muted = pmute
             if pin.follow:
                 s0 = pin.follow[0]
                 pin.volume, pin.muted = s0.volume, s0.muted
@@ -391,6 +406,9 @@ class Model(GObject.Object):
                 pin.subtitle = "Using a microphone"
             else:
                 pin.subtitle = "Not playing"
+            if not pin.follow:
+                pin.volume = 1.0 if pvol is None else pvol
+                pin.muted = pmute
         seen = {c.pw_id: (c.kind, c.title, getattr(c, "pin_key", None)) for c in apps}
         for sid, v in seen.items():
             if self._seen_apps.get(sid) != v:
@@ -1157,7 +1175,10 @@ class Model(GObject.Object):
         if n and n.kind == "app":
             for st in n.follow:
                 self.g.set_volume(st.pw_id, v)
+                self._vol_applied.add(st.pw_id)
             n.volume = v
+            n.pin["volume"] = round(v, 3)
+            self.save()
             self.emit("changed")
             return
         if n and n.pw_id is not None:
@@ -1169,9 +1190,15 @@ class Model(GObject.Object):
         self.touch(key)
         n = self.nodes.get(key)
         if n and n.kind == "app":
+            new = not n.muted
             for st in n.follow:
-                if st.muted == n.muted:
-                    self.g.toggle_mute(st.pw_id)
+                if bool(st.muted) != new:
+                    self.g.set_mute(st.pw_id, new)
+                self._vol_applied.add(st.pw_id)
+            n.pin["muted"] = new
+            n.muted = new
+            self.save()
+            self.emit("changed")
             return
         if n and n.pw_id is not None:
             self.g.toggle_mute(n.pw_id)

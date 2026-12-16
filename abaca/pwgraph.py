@@ -241,6 +241,9 @@ class PwGraph(GObject.Object):
     def toggle_mute(self, node_id):
         self._run("wpctl", "set-mute", str(node_id), "toggle")
 
+    def set_mute(self, node_id, muted):
+        self._run("wpctl", "set-mute", str(node_id), "1" if muted else "0")
+
     def set_volume(self, node_id, vol):
         """Coalesced: rapid slider drags only send the latest value."""
         with self._vol_lock:
@@ -254,6 +257,8 @@ class PwGraph(GObject.Object):
         with self._vol_lock:
             pend, self._vol_pending = self._vol_pending, {}
         for nid, v in pend.items():
+            n = self.objects.get(nid)
+            log(f"volume           {nid}({self.props(n).get('node.name') or ''}) -> {max(0.0, min(1.5, v)):.3f}")
             subprocess.run(["wpctl", "set-volume", str(nid), f"{max(0.0, min(1.5, v)):.3f}"],
                            capture_output=True, timeout=5)
 

@@ -92,6 +92,7 @@ class History:
     def undo(self):
         if self.can_undo:
             label = self.labels[self.cur - 1]
+            log(f"USER             Undo {label}")
             self.jump(self.cur - 1)
             return label
         return None
@@ -99,6 +100,7 @@ class History:
     def redo(self):
         if self.can_redo:
             label = self.labels[self.cur]
+            log(f"USER             Redo {label}")
             self.jump(self.cur + 1)
             return label
         return None
@@ -125,7 +127,7 @@ class History:
               "streams": {}, "recorders": {}, "volumes": {},
               "defaults": (m.g.default_sink_name(), m.g.default_source_name())}
         for n in m.nodes.values():
-            if n.volume is not None and n.pw_id is not None:
+            if n.volume is not None and (n.pw_id is not None or n.kind == "app"):
                 st["volumes"][n.key] = (round(n.volume, 3), bool(n.muted))
             if n.kind == "stream" and n.pw_id is not None:
                 dsts = sorted(w.dst for w in m.wires_from(n.key))
@@ -175,7 +177,7 @@ class History:
             # volumes, mutes, defaults
             for key, (vol, muted) in st["volumes"].items():
                 n = m.nodes.get(key)
-                if not n or n.pw_id is None or n.volume is None:
+                if not n or (n.pw_id is None and n.kind != "app") or n.volume is None:
                     continue
                 if abs(n.volume - vol) > 0.005:
                     m.set_volume(key, vol)
