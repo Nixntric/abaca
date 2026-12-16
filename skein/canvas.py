@@ -14,8 +14,15 @@ SOCK_DY = HEAD + 19
 SOCK_R = 7
 SLIDER = (10, HEAD + 36, W - 20, 22)
 METER = (10, HEAD + 27, W - 20, 4)
-EQ_H = 118       # extra height of an equalizer block
+EQ_H = 138       # extra height of an equalizer block
 EQ_AREA = (10, H - 4, W - 20, 92)   # band sliders (x, y, w, h) inside the block
+EQ_BTNS = (H + 112, 20)              # (y, height) of the Reset / Presets row
+
+
+def eq_buttons():
+    """[(name, x, w)] of the buttons under an EQ's bands (block coordinates)."""
+    half = (W - 20 - 6) / 2
+    return [("reset", 10, half), ("presets", 10 + half + 6, half)]
 
 
 def node_h(n):
@@ -220,6 +227,7 @@ class Canvas(Gtk.Widget):
         self.ox, self.oy, self.zoom = view
         self.auto_pos = {}
         self._fresh = []             # nodes placed since the last frame
+        self.need_frame = False
         self.selected = None
         self.hover = None
         self.drag = None             # dict describing the gesture in progress
@@ -398,7 +406,12 @@ class Canvas(Gtk.Widget):
                 nx, ny = self.pos(n)
                 band = self._eq_band_at(n, wx - nx, wy - ny)
                 if band is not None:
+                    self.m.history.cancel()     # the press already began a band drag
+                    if self.drag and self.drag.get("mode") == "eq":
+                        self.drag = None
+                    self.m.history.begin()
                     self.m.set_eq_gain(n.key, band, 0)
+                    self.m.history.commit(f"Reset EQ {EQ_LABELS[band]} on {n.title}", changed="auto")
                     return
             if n and n.kind == "bt" and not n.connected:
                 self.m.bt_toggle(n.key)
@@ -431,17 +444,25 @@ class Canvas(Gtk.Widget):
             lx, ly = wx - nx, wy - ny
             sx, sy, sw, sh = SLIDER
             if n.volume is not None and sx <= lx <= sx + sw and sy <= ly <= sy + sh:
+                self.m.history.begin()
                 self.drag = {"mode": "volume", "node": n}
                 self._set_vol_from(n, lx)
                 return
             if n.volume is not None and W - 34 <= lx <= W - 4 and ly <= HEAD:
                 self.drag = {"mode": "mute", "node": n}
                 return
+            btn = self._eq_button_at(n, lx, ly)
+            if btn:
+                self.drag = {"mode": "button", "node": n, "button": btn}
+                self.queue_draw()
+                return
             band = self._eq_band_at(n, lx, ly)
             if band is not None:
+                self.m.history.begin()
+                # gains change on drag, not on press, so a double-click can reset cleanly
                 self.drag = {"mode": "eq", "node": n, "band": band}
-                self._set_band_from(n, band, ly)
                 return
+            self.m.history.begin()
             self.drag = {"mode": "move", "node": n, "start": (nx, ny)}
             self.queue_draw()
             return
@@ -451,6 +472,17 @@ class Canvas(Gtk.Widget):
         else:
             self._start_pan(x, y)
         self.queue_draw()
+
+    def _eq_button_at(self, n, lx, ly):
+        if n.kind != "eq":
+            return None
+        by, bh = EQ_BTNS
+        if not by <= ly <= by + bh:
+            return None
+        for name, bx, bw in eq_buttons():
+            if bx <= lx <= bx + bw:
+                return name
+        return None
 
     def _eq_band_at(self, n, lx, ly):
         if n.kind != "eq":
@@ -511,8 +543,22 @@ class Canvas(Gtk.Widget):
         if not d:
             return
         moved = math.hypot(dx, dy) > 4
-        if d["mode"] == "move" and moved:
-            self.m.save()
+        if d["mode"] == "move":
+            if moved:
+                self.m.save()
+            self.m.history.commit(f"Move {d['node'].title}", changed=moved)
+        elif d["mode"] == "volume":
+            self.m.history.commit(f"Volume of {d['node'].title}", changed="auto")
+        elif d["mode"] == "eq":
+            from .eq import LABELS
+            self.m.history.commit(f"EQ {LABELS[d['band']]} on {d['node'].title}", changed="auto")
+        elif d["mode"] == "button" and not moved:
+            n = d["node"]
+            if d["button"] == "reset":
+                self.m.set_eq_preset(n.key, [0] * 10, label=f"Reset {n.title}")
+            else:
+                ok, sx, sy = g.get_start_point()
+                self.on_menu("eq-presets", n.key, sx, sy)
         elif d["mode"] == "mute" and not moved:
             self.m.toggle_mute(d["node"].key)
         elif d["mode"] == "pan":
@@ -528,7 +574,7 @@ class Canvas(Gtk.Widget):
         src = d["from"]
         if d["side"] == "in":
             if tgt:
-                self.m.connect(tgt.key, src.key, add=d["shift"] or tgt.saved_routes)
+                self.m.wire(tgt.key, src.key, add=d["shift"] or tgt.saved_routes)
             return
         pick = d.get("pickup")
         if pick:
@@ -538,7 +584,7 @@ class Canvas(Gtk.Widget):
                 self.m.reroute(pick.src, pick.dst, tgt.key)
             return
         if tgt:
-            self.m.connect(src.key, tgt.key, add=d["shift"] or src.saved_routes)
+            self.m.wire(src.key, tgt.key, add=d["shift"] or src.saved_routes)
 
     def _apply_cut(self, pts):
         if len(pts) < 2:
@@ -674,6 +720,9 @@ class Canvas(Gtk.Widget):
     def do_snapshot(self, snap):
         vw, vh = self.get_width(), self.get_height()
         self.layout()
+        if self.need_frame and vw > 300 and vh > 200 and len(self.m.nodes) > 1:
+            self.need_frame = False
+            GLib.idle_add(lambda: (self.frame_all(), False)[1])
         now = time.monotonic()
         self._meter_dt, self._meter_t = min(0.2, now - self._meter_t), now
         if self._fresh:
@@ -936,6 +985,20 @@ class Canvas(Gtk.Widget):
         cr.set_source_rgba(1, 1, 1, 0.35)
         cr.set_line_width(1.3)
         cr.stroke()
+        by, bh = EQ_BTNS
+        pressed = self.drag and self.drag.get("mode") == "button" and self.drag.get("node") is n
+        flat = all(g == 0 for g in gains)
+        for name, bx, bw in eq_buttons():
+            down = pressed and self.drag.get("button") == name
+            _rrect(cr, x + bx, y + by, bw, bh, 5)
+            cr.set_source_rgb(*((0.22,) * 3 if down else (0.33,) * 3))
+            cr.fill()
+            text = "Reset" if name == "reset" else "Presets ▾"
+            lay = self._layout(cr, text, 10.5)
+            _, lr = lay.get_pixel_extents()
+            cr.move_to(x + bx + (bw - lr.width) / 2, y + by + (bh - lr.height) / 2 - 1)
+            cr.set_source_rgba(1, 1, 1, 0.4 if (name == "reset" and flat) or dim else 0.9)
+            cr.show_layout(lay)
         for lbl, yy in (("+12", ey), ("-12", ey + eh - 9)):
             lay = self._layout(cr, lbl, 7.5)
             cr.move_to(ex + ew - 18, yy)

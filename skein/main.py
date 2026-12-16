@@ -56,6 +56,10 @@ backwards from its socket to a mic, to switch what it records.
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
 
+<b>Undo</b>
+Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes. The clock button lists every \
+step since Skein opened; click one to jump straight there.
+
 <b>Moving around</b>
 Drag empty space or middle-drag to pan. Touchpad scroll pans, pinch or \
 Ctrl+scroll zooms; a mouse wheel zooms. <b>Home</b> frames everything, \
@@ -84,6 +88,20 @@ class Window(Adw.ApplicationWindow):
         add = Gtk.MenuButton(menu_model=addm, tooltip_text="Add a bus or virtual mic")
         add.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Add"))
         header.pack_start(add)
+        self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo (Ctrl+Z)")
+        self.undo_btn.connect("clicked", lambda *_: self.undo())
+        self.redo_btn = Gtk.Button(icon_name="edit-redo-symbolic", tooltip_text="Redo (Ctrl+Shift+Z)")
+        self.redo_btn.connect("clicked", lambda *_: self.redo())
+        self.hist_btn = Gtk.MenuButton(icon_name="document-open-recent-symbolic", tooltip_text="History")
+        self.hist_pop = Gtk.Popover()
+        self.hist_pop.connect("show", lambda *_: self._fill_history())
+        self.hist_btn.set_popover(self.hist_pop)
+        ub = Gtk.Box(css_classes=["linked"])
+        for b in (self.undo_btn, self.redo_btn, self.hist_btn):
+            ub.append(b)
+        header.pack_start(ub)
+        m.history.listeners.append(self._history_changed)
+        self._history_changed()
         fit = Gtk.Button(icon_name="zoom-fit-best-symbolic", tooltip_text="Frame all (Home)")
         fit.connect("clicked", lambda *_: self.canvas.frame_all())
         header.pack_start(fit)
@@ -118,7 +136,53 @@ class Window(Adw.ApplicationWindow):
         self.connect("unmap", lambda *_: app.model.meters.set_enabled(False))
         self._popover = None
         if not m.config.get("view"):
-            GLib.timeout_add(600, lambda: (self.canvas.frame_all(), False)[1])
+            self.canvas.need_frame = True     # fit everything once the window has its size
+
+    # ------------------------------------------------------------ undo / redo
+    def undo(self):
+        label = self.app.model.history.undo()
+        if label:
+            self.toast(f"Undid: {label}")
+
+    def redo(self):
+        label = self.app.model.history.redo()
+        if label:
+            self.toast(f"Redid: {label}")
+
+    def _history_changed(self):
+        h = self.app.model.history
+        self.undo_btn.set_sensitive(h.can_undo)
+        self.redo_btn.set_sensitive(h.can_redo)
+        self.undo_btn.set_tooltip_text(f"Undo {h.labels[h.cur - 1]} (Ctrl+Z)" if h.can_undo else "Nothing to undo")
+        self.redo_btn.set_tooltip_text(f"Redo {h.labels[h.cur]} (Ctrl+Shift+Z)" if h.can_redo else "Nothing to redo")
+        if self.hist_pop.get_visible():
+            self._fill_history()
+
+    def _fill_history(self):
+        h = self.app.model.history
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=6, margin_bottom=6,
+                      margin_start=6, margin_end=6)
+        box.append(Gtk.Label(label="History", css_classes=["heading"], xalign=0, margin_bottom=4,
+                             margin_start=6))
+        rows = ["Start (when Skein opened)"] + h.labels
+        lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for i, text in enumerate(rows):
+            b = Gtk.Button(has_frame=False)
+            lab = Gtk.Label(label=("●  " if i == h.cur else "    ") + text, xalign=0,
+                            ellipsize=3, width_chars=34, max_width_chars=48)
+            if i > h.cur:
+                lab.add_css_class("dim-label")     # undone steps you can redo
+            if i == h.cur:
+                lab.add_css_class("heading")
+            b.set_child(lab)
+            b.connect("clicked", lambda _b, i=i: (h.jump(i), self.hist_pop.popdown()))
+            lst.append(b)
+        sc = Gtk.ScrolledWindow(child=lst, propagate_natural_height=True, max_content_height=420,
+                                hscrollbar_policy=Gtk.PolicyType.NEVER)
+        box.append(sc)
+        self.hist_pop.set_child(box)
+        # keep the newest steps in view
+        GLib.idle_add(lambda: (sc.get_vadjustment().set_value(sc.get_vadjustment().get_upper()), False)[1])
 
     def _on_close(self, *_):
         self.set_visible(False)
@@ -131,6 +195,15 @@ class Window(Adw.ApplicationWindow):
         from gi.repository import Gdk
         name = Gdk.keyval_name(keyval) or ""
         shift = state & Gdk.ModifierType.SHIFT_MASK
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+        if ctrl and name in ("z", "Z"):
+            self.redo() if shift else self.undo()
+            return True
+        if ctrl and name in ("y", "Y"):
+            self.redo()
+            return True
+        if ctrl:
+            return False
         if name in ("A", "a") and shift:
             self.add_bus_dialog()
             return True
@@ -189,7 +262,11 @@ class Window(Adw.ApplicationWindow):
     def show_menu(self, kind, target, x, y):
         m = self.app.model
         items = []
-        if kind == "canvas":
+        if kind == "eq-presets":
+            items = [(name, (lambda name=name, g=g: m.set_eq_preset(
+                         target, g, label=f"{name} preset on {m._t(target)}")))
+                     for name, g in EQ_PRESETS.items()]
+        elif kind == "canvas":
             items = [("Add bus…", self.add_bus_dialog),
                      ("Add equalizer…", self.add_eq_dialog),
                      ("Add virtual mic…", self.add_vmic_dialog),
@@ -211,9 +288,11 @@ class Window(Adw.ApplicationWindow):
                          ("Unplug outputs", lambda: m.silence(n.key)),
                          ("Delete bus", lambda: m.delete_bus(n.key))]
             elif n.kind == "eq":
-                items = [(f"Preset: {name}", (lambda g=g: m.set_eq_preset(n.key, g)))
-                         for name, g in EQ_PRESETS.items()]
-                items += [("Rename…", lambda: self._entry_dialog(
+                items = [(f"Preset: {name}", (lambda name=name, g=g: m.set_eq_preset(
+                             n.key, g, label=f"{name} preset on {n.title}")))
+                          for name, g in EQ_PRESETS.items()]
+                items += [("Reset to flat", lambda: m.set_eq_preset(n.key, [0] * 10, label=f"Reset {n.title}")),
+                          ("Rename…", lambda: self._entry_dialog(
                               "Rename equalizer", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                           ("Unplug outputs", lambda: m.silence(n.key)),
                           ("Delete equalizer", lambda: m.delete_bus(n.key))]

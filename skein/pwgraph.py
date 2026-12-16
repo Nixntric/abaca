@@ -171,7 +171,7 @@ class PwGraph(GObject.Object):
                 continue
             try:
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-                if r.returncode != 0 and "File exists" not in r.stderr:
+                if r.returncode != 0 and "File exists" not in r.stderr and "No such file" not in r.stderr:
                     print("skein:", " ".join(argv), "->", r.stderr.strip())
             except Exception as e:
                 print("skein:", argv, e)

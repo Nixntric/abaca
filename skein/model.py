@@ -10,6 +10,7 @@ import time
 from gi.repository import GLib, GObject
 
 from . import eq as eqmod
+from .history import History, undoable
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
@@ -87,6 +88,7 @@ class Model(GObject.Object):
         self.bt = bluez
         self.tabs = tabs
         self.meters = None        # set by the app (Meters)
+        self.history = History(self)
         self.config = self._load()
         self.nodes = {}
         self.wires = []
@@ -423,7 +425,7 @@ class Model(GObject.Object):
             return src.kind in ("source", "vmic")
         return src.kind != "vmic"
 
-    def connect(self, src_key, dst_key, add=False):
+    def wire(self, src_key, dst_key, add=False):
         src, dst = self.nodes.get(src_key), self.nodes.get(dst_key)
         if not self.can_link(src, dst):
             return
@@ -522,22 +524,22 @@ class Model(GObject.Object):
         if not src or not old or not new or not self.can_link(src, new):
             return
         if old.kind == "recorder" or new.kind == "recorder":
-            self.connect(src_key, new_key)
+            self.wire(src_key, new_key)
             return
         if src.saved_routes:
             if self._bus_reaches(new_key, src_key):
                 self.emit("message", "That would make a loop.")
                 return
             self.disconnect(src_key, old_key)
-            self.connect(src_key, new_key, add=True)
+            self.wire(src_key, new_key, add=True)
             return
         others = [w for w in self.wires_from(src_key) if w.dst != old_key]
         if old.kind == "vmic" or new.kind == "vmic":
             self.disconnect(src_key, old_key)
-            self.connect(src_key, new_key, add=True)
+            self.wire(src_key, new_key, add=True)
             return
         if not others or new.pw_id is None:
-            self.connect(src_key, new_key)
+            self.wire(src_key, new_key)
             return
         if old.name == self._owned_target(src):
             for w in others:
@@ -571,7 +573,7 @@ class Model(GObject.Object):
         n = self.nodes.get(key)
         d = self.g.node_by_name(self.g.default_sink_name() or "")
         if n and d:
-            self.connect(key, next((c.key for c in self.nodes.values() if c.pw_id == d["id"]), ""))
+            self.wire(key, next((c.key for c in self.nodes.values() if c.pw_id == d["id"]), ""))
 
     def add_bus(self, name):
         name = name.strip() or "Bus"
@@ -625,7 +627,7 @@ class Model(GObject.Object):
         self.save()
         self.emit("changed")
 
-    def set_eq_preset(self, key, gains):
+    def set_eq_preset(self, key, gains, label=None):
         for i, g in enumerate(gains):
             self.set_eq_gain(key, i, g)
 
@@ -666,6 +668,20 @@ class Model(GObject.Object):
             self.g.destroy(n.pw_id)
         self.rebuild()
 
+    def _remove_virtual(self, key):
+        """Tear down a bus / virtual mic / EQ's PipeWire side (no config change)."""
+        kind, _, vid = key.partition(":")
+        if kind == "eq":
+            eqmod.kill(vid)
+            return
+        n = self.nodes.get(key)
+        if n and n.pw_id is not None:
+            self.g.destroy(n.pw_id)
+
+    def _t(self, key):
+        n = self.nodes.get(key)
+        return n.title if n else key.partition(":")[2]
+
     def make_default(self, key):
         """Default output for outputs; default microphone for mics."""
         n = self.nodes.get(key)
@@ -693,3 +709,23 @@ class Model(GObject.Object):
         else:
             self.bt.connect_device(n.mac)
             self.emit("message", f"Connecting to {n.title}…")
+
+
+# ---------------------------------------------------------------- undo labels
+_UNDOABLE = {
+    "wire": lambda m, s, d, add=False: f"Wire {m._t(s)} → {m._t(d)}",
+    "disconnect": lambda m, s, d: f"Unplug {m._t(s)} → {m._t(d)}",
+    "reroute": lambda m, s, o, n: f"Move {m._t(s)} from {m._t(o)} to {m._t(n)}",
+    "silence": lambda m, k: f"Silence {m._t(k)}",
+    "to_default": lambda m, k: f"{m._t(k)} → default output",
+    "add_bus": lambda m, name: f"Add bus “{name.strip() or 'Bus'}”",
+    "add_vmic": lambda m, name: f"Add virtual mic “{name.strip() or 'Virtual mic'}”",
+    "add_eq": lambda m, name: f"Add equalizer “{name.strip() or 'Equalizer'}”",
+    "rename_bus": lambda m, k, name: f"Rename {m._t(k)} to “{name.strip()}”",
+    "delete_bus": lambda m, k: f"Delete {m._t(k)}",
+    "make_default": lambda m, k: f"Make {m._t(k)} the default",
+    "toggle_mute": lambda m, k: f"{'Unmute' if m.nodes.get(k) and m.nodes[k].muted else 'Mute'} {m._t(k)}",
+    "set_eq_preset": lambda m, k, gains, label=None: label or f"EQ preset on {m._t(k)}",
+}
+for _name, _fn in _UNDOABLE.items():
+    setattr(Model, _name, undoable(_fn)(getattr(Model, _name)))
