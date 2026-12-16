@@ -39,7 +39,7 @@ class Bluez(GObject.Object):
             self._mgr.connect("object-removed", lambda *a: self._refresh())
             self._mgr.connect("interface-proxy-properties-changed", lambda *a: self._refresh())
         except GLib.Error as e:
-            print("skein: no bluez:", e.message)
+            print("abaca: no bluez:", e.message)
         self._refresh()
 
     def _refresh(self):

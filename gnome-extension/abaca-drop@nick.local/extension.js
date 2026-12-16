@@ -1,6 +1,6 @@
-// Lets app icons dragged from the dash / dock / app grid be dropped on Skein.
+// Lets app icons dragged from the dash / dock / app grid be dropped on Abaca.
 // GNOME Shell keeps those drags to itself (apps never see them), so this
-// watches drops and, when one lands on a Skein window, tells Skein over D-Bus
+// watches drops and, when one lands on an Abaca window, tells Abaca over D-Bus
 // (org.freedesktop.Application.ActivateAction "drop-app").
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -8,7 +8,7 @@ import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const SKEIN_ID = /^io\.github\.nixntric\.Skein/;
+const ABACA_ID = /^io\.github\.nixntric\.Abaca/;
 
 function appOf(source) {
     if (!source)
@@ -16,7 +16,7 @@ function appOf(source) {
     return source.app ?? source._app ?? source.child?._delegate?.app ?? null;
 }
 
-export default class SkeinDrop extends Extension {
+export default class AbacaDrop extends Extension {
     enable() {
         this._app = null;
         this._monitor = {
@@ -36,13 +36,13 @@ export default class SkeinDrop extends Extension {
         this._app = null;
     }
 
-    _skeinAt(x, y, target) {
+    _abacaAt(x, y, target) {
         if (Main.overview.visible) {
             // a window thumbnail in the overview
             for (let a = target; a; a = a.get_parent()) {
                 const w = a.metaWindow ?? a._delegate?.metaWindow;
                 if (w)
-                    return SKEIN_ID.test(w.get_wm_class() ?? '') ? [w, null] : null;
+                    return ABACA_ID.test(w.get_wm_class() ?? '') ? [w, null] : null;
             }
             return null;
         }
@@ -54,7 +54,7 @@ export default class SkeinDrop extends Extension {
             const r = w.get_frame_rect();
             if (x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height)
                 continue;
-            if (!SKEIN_ID.test(w.get_wm_class() ?? ''))
+            if (!ABACA_ID.test(w.get_wm_class() ?? ''))
                 return null;      // another window is on top here
             const b = w.get_buffer_rect();
             return [w, [x - b.x, y - b.y]];
@@ -68,7 +68,7 @@ export default class SkeinDrop extends Extension {
         if (!app)
             return DND.DragDropResult.CONTINUE;
         const [x, y] = global.get_pointer();
-        const hit = this._skeinAt(x, y, ev.targetActor);
+        const hit = this._abacaAt(x, y, ev.targetActor);
         if (!hit)
             return DND.DragDropResult.CONTINUE;
         const [win, rel] = hit;
@@ -84,7 +84,7 @@ export default class SkeinDrop extends Extension {
                 try {
                     conn.call_finish(res);
                 } catch (e) {
-                    console.warn(`skein-drop: ${e.message}`);
+                    console.warn(`abaca-drop: ${e.message}`);
                 }
             });
         // CONTINUE: let the shell finish the drag normally (the icon flies home)

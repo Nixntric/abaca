@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from gi.repository import GLib, GObject
 
-PORT = int(os.environ.get("SKEIN_TAB_PORT", "47817"))
+PORT = int(os.environ.get("ABACA_TAB_PORT", "47817"))
 WINDOW = 4.0          # seconds between "tab got loud" and "stream started"
 BROWSER_BINARIES = {"brave", "chrome", "chromium", "google-chrome", "chromium-browser", "vivaldi-bin",
                     "opera", "msedge"}
@@ -62,7 +62,7 @@ class TabTracker(GObject.Object):
         try:
             srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
         except OSError as e:
-            print(f"skein: tab-name listener not started (port {PORT}: {e.strerror})")
+            print(f"abaca: tab-name listener not started (port {PORT}: {e.strerror})")
             return
         self.listening = True
         srv.serve_forever()

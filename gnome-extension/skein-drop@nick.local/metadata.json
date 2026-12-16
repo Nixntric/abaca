@@ -1,6 +1,0 @@
-{
-  "uuid": "skein-drop@nick.local",
-  "name": "Skein: drop apps onto Skein",
-  "description": "Drag an app from the dock or the app grid onto the Skein audio router to add a block for it.",
-  "shell-version": ["46", "47", "48", "49", "50"]
-}

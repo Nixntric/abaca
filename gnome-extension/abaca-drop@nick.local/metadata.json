@@ -1,0 +1,6 @@
+{
+  "uuid": "abaca-drop@nick.local",
+  "name": "Abaca: drop apps onto Abaca",
+  "description": "Drag an app from the dock or the app grid onto the Abaca audio router to add a block for it.",
+  "shell-version": ["46", "47", "48", "49", "50"]
+}

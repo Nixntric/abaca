@@ -1,5 +1,5 @@
 """Live view of the PipeWire graph (via `pw-dump --monitor`) plus the
-commands Skein uses to change it (pw-metadata, pw-link, pw-cli, wpctl)."""
+commands Abaca uses to change it (pw-metadata, pw-link, pw-cli, wpctl)."""
 
 import json
 import queue
@@ -9,9 +9,9 @@ import time
 
 from gi.repository import GLib, GObject
 
-SILENCE_NAME = "skein.silence"
-BUS_PREFIX = "skein.bus."
-VMIC_PREFIX = "skein.vmic."
+SILENCE_NAME = "abaca.silence"
+BUS_PREFIX = "abaca.bus."
+VMIC_PREFIX = "abaca.vmic."
 
 
 def _spa_str(s):
@@ -57,7 +57,7 @@ class PwGraph(GObject.Object):
                     GLib.idle_add(self._apply, data, fresh)
                     fresh = False
             except Exception as e:  # pragma: no cover
-                print("skein: pw-dump monitor failed:", e)
+                print("abaca: pw-dump monitor failed:", e)
             time.sleep(2)  # pipewire restarted? reconnect
 
     def _apply(self, items, fresh):
@@ -167,14 +167,14 @@ class PwGraph(GObject.Object):
                 try:
                     argv[0]()
                 except Exception as e:
-                    print("skein: callback failed:", e)
+                    print("abaca: callback failed:", e)
                 continue
             try:
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
                 if r.returncode != 0 and "File exists" not in r.stderr and "No such file" not in r.stderr:
-                    print("skein:", " ".join(argv), "->", r.stderr.strip())
+                    print("abaca:", " ".join(argv), "->", r.stderr.strip())
             except Exception as e:
-                print("skein:", argv, e)
+                print("abaca:", argv, e)
 
     def set_target(self, node_id, target_name):
         self._run("pw-metadata", str(node_id), "target.object", target_name)

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Skein tab names",
+  "name": "Abaca tab names",
   "version": "1.0",
-  "description": "Tells the Skein audio router (on this computer) which tabs are playing sound, so it can show each tab by its title.",
+  "description": "Tells the Abaca audio router (on this computer) which tabs are playing sound, so it can show each tab by its title.",
   "permissions": ["tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1:47817/*"],
   "background": { "service_worker": "background.js" },

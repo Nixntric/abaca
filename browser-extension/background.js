@@ -1,5 +1,5 @@
-// Skein tab names: report audible tabs (title + when they started making
-// sound) to Skein on 127.0.0.1. Nothing leaves this computer.
+// Abaca tab names: report audible tabs (title + when they started making
+// sound) to Abaca on 127.0.0.1. Nothing leaves this computer.
 const URL_ = "http://127.0.0.1:47817/tabs";
 const BROWSER = (navigator.brave ? "Brave"
   : (navigator.userAgentData?.brands || []).some(b => b.brand === "Google Chrome") ? "Google Chrome"
@@ -23,7 +23,7 @@ async function push() {
                         headers: { "Content-Type": "application/json" } });
     events = [];
   } catch (e) {
-    events = events.slice(-50);   // Skein not running; keep a few for later
+    events = events.slice(-50);   // Abaca not running; keep a few for later
   }
 }
 
@@ -46,6 +46,6 @@ chrome.tabs.onUpdated.addListener((id, info) => {
 chrome.tabs.onRemoved.addListener(() => soon());
 chrome.runtime.onStartup.addListener(() => soon());
 chrome.runtime.onInstalled.addListener(() => soon());
-chrome.alarms.create("skein", { periodInMinutes: 0.5 });
+chrome.alarms.create("abaca", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => soon(0));
 soon(0);

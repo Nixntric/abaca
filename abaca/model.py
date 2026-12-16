@@ -1,4 +1,4 @@
-"""Turns the PipeWire graph + BlueZ devices + Skein's config into the nodes
+"""Turns the PipeWire graph + BlueZ devices + Abaca's config into the nodes
 and wires shown on the canvas, and turns wire edits back into PipeWire
 commands."""
 
@@ -14,7 +14,7 @@ from . import pins as pinmod
 from .history import History, undoable
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
-CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "skein")
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "abaca")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 DEFAULT_CONFIG = {
@@ -61,7 +61,7 @@ class CNode:
 
     @property
     def saved_routes(self):
-        """Buses, EQs, mics and pinned apps: Skein keeps their wiring in config."""
+        """Buses, EQs, mics and pinned apps: Abaca keeps their wiring in config."""
         return self.kind in ("bus", "eq", "source", "app")
 
     @property
@@ -190,7 +190,7 @@ class Model(GObject.Object):
             if name.startswith(eqmod.PREFIX) and name.endswith(".out"):
                 eq_outs[name[len(eqmod.PREFIX):-4]] = n
                 continue
-            if name.startswith("skein.meter."):
+            if name.startswith("abaca.meter."):
                 continue
             if mc == "Stream/Output/Audio":
                 app = p.get("application.name") or p.get("node.description") or name
@@ -425,7 +425,7 @@ class Model(GObject.Object):
         if not g.objects:
             return False
         if not g.node_by_name(SILENCE_NAME) and self._try("silence", 5):
-            g.create_null_sink(SILENCE_NAME, "Nowhere (Skein)", hidden=True)
+            g.create_null_sink(SILENCE_NAME, "Nowhere (Abaca)", hidden=True)
         for b in self.config["buses"]:
             if not g.node_by_name(BUS_PREFIX + b["id"]) and self._try("bus:" + b["id"], 5):
                 g.create_null_sink(BUS_PREFIX + b["id"], b["name"])

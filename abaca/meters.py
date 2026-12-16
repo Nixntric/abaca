@@ -15,7 +15,7 @@ from gi.repository import GLib
 
 RATE = 16000
 CHUNK = RATE // 25          # 40 ms
-PREFIX = "skein.meter."
+PREFIX = "abaca.meter."
 
 
 def _die_with_parent():
@@ -26,7 +26,7 @@ def _die_with_parent():
 
 
 def _kill_orphans():
-    """Meters left behind by a Skein that crashed: parent is gone (reparented)."""
+    """Meters left behind by an Abaca that crashed: parent is gone (reparented)."""
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
@@ -39,7 +39,7 @@ def _kill_orphans():
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
             with open(f"/proc/{ppid}/cmdline", "rb") as f:
                 parent = f.read()
-            if b"skein" not in parent:
+            if b"abaca" not in parent:
                 os.kill(int(pid), signal.SIGTERM)
         except (OSError, ValueError, IndexError):
             continue
@@ -89,7 +89,7 @@ class Meters:
     # ------------------------------------------------------------ processes
     def _start(self, tid):
         props = ("{ node.name=%s%d node.autoconnect=false stream.monitor=true node.passive=true "
-                 "node.dont-reconnect=true media.name=\"Skein meter\" application.name=\"Skein meter\" "
+                 "node.dont-reconnect=true media.name=\"Abaca meter\" application.name=\"Abaca meter\" "
                  # GNOME's mic indicator ignores level meters only by this id (its own
                  # sound panel's). Meters are passive, so they never open a mic themselves.
                  "application.id=org.gnome.VolumeControl node.virtual=true }" % (PREFIX, tid))

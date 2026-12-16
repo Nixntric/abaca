@@ -1,4 +1,4 @@
-"""Skein: route app audio to outputs by dragging wires between nodes."""
+"""Abaca: route app audio to outputs by dragging wires between nodes."""
 
 import os
 import sys
@@ -18,8 +18,8 @@ from .pwgraph import PwGraph  # noqa: E402
 from .meters import Meters  # noqa: E402
 from .tabs import TabTracker  # noqa: E402
 
-APP_ID = os.environ.get("SKEIN_APP_ID", "io.github.nixntric.Skein")  # override for testing
-AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "skein.desktop")
+APP_ID = os.environ.get("ABACA_APP_ID", "io.github.nixntric.Abaca")  # override for testing
+AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "abaca.desktop")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 HELP = """<b>Wires</b>
@@ -31,7 +31,7 @@ HELP = """<b>Wires</b>
 
 <b>Buses</b>
 A bus is a junction: wire apps into it, then wire it to one or more outputs. \
-Plain drags from a bus add outputs instead of replacing them. Skein remembers \
+Plain drags from a bus add outputs instead of replacing them. Abaca remembers \
 bus wiring and puts it back when a device reconnects.
 
 <b>Equalizers</b>
@@ -56,7 +56,7 @@ backwards from its socket to a mic, to switch what it records.
 
 <b>Apps before they play</b>
 Add → App or website (Shift+S), or drag an app from Files / a link from the \
-browser onto Skein, to keep a block for it. Wire it now: when the app (or a \
+browser onto Abaca, to keep a block for it. Wire it now: when the app (or a \
 tab on that website) starts playing, its sound folds into that block and goes \
 where it's wired. Wire a mic into the block to choose what a calling app \
 (Signal, Discord…) records. Right-click a playing app → Keep a block for it.
@@ -66,20 +66,20 @@ Paired speakers show even when off. Wire to one (or double-click it) to connect.
 
 <b>Undo</b>
 Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes. The clock button lists every \
-step since Skein opened; click one to jump straight there.
+step since Abaca opened; click one to jump straight there.
 
 <b>Moving around</b>
 Drag empty space or middle-drag to pan. Touchpad scroll pans, pinch or \
 Ctrl+scroll zooms; a mouse wheel zooms. <b>Home</b> frames everything, \
 <b>Shift+A</b> adds a bus, <b>Shift+M</b> a virtual mic, <b>Delete</b> removes the selected one.
 
-An app with no wires is silent. Closing the window keeps Skein running so \
+An app with no wires is silent. Closing the window keeps Abaca running so \
 bus routes stay in place; use Quit in the menu to stop it."""
 
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="Skein")
+        super().__init__(application=app, title="Abaca")
         self.app = app
         self.set_default_size(1180, 720)
         m = app.model
@@ -120,7 +120,7 @@ class Window(Adw.ApplicationWindow):
         menu.append("Tidy layout", "win.arrange")
         menu.append("Start at login", "app.autostart")
         menu.append("Help", "win.help")
-        menu.append("Quit Skein", "app.quit")
+        menu.append("Quit Abaca", "app.quit")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
 
         tv = Adw.ToolbarView(content=self.toasts)
@@ -175,7 +175,7 @@ class Window(Adw.ApplicationWindow):
                       margin_start=6, margin_end=6)
         box.append(Gtk.Label(label="History", css_classes=["heading"], xalign=0, margin_bottom=4,
                              margin_start=6))
-        rows = ["Start (when Skein opened)"] + h.labels
+        rows = ["Start (when Abaca opened)"] + h.labels
         lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         for i, text in enumerate(rows):
             b = Gtk.Button(has_frame=False)
@@ -260,7 +260,7 @@ class Window(Adw.ApplicationWindow):
         def made(name):
             self.canvas.selected = self.app.model.add_vmic(name)
             self.toast(f"“{name.strip() or 'Virtual mic'}” now shows up as a microphone in other apps")
-        self._entry_dialog("New virtual mic", "Skein Mic", "Add", made)
+        self._entry_dialog("New virtual mic", "Abaca Mic", "Add", made)
 
     def add_eq_dialog(self):
         def made(name):
@@ -277,7 +277,7 @@ class Window(Adw.ApplicationWindow):
                       margin_bottom=12, margin_start=12, margin_end=12)
         box.append(Gtk.Label(
             label="Its block waits on the canvas. Wire it now and the sound goes there as soon "
-                  "as the app plays. You can also drag an app or a web link onto Skein.",
+                  "as the app plays. You can also drag an app or a web link onto Abaca.",
             wrap=True, xalign=0, css_classes=["dim-label"]))
         search = Gtk.SearchEntry(placeholder_text="Search apps, or type a website (youtube.com)")
         box.append(search)
@@ -370,7 +370,7 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def show_help(self):
-        d = Adw.AlertDialog(heading="Using Skein", body=HELP, body_use_markup=True)
+        d = Adw.AlertDialog(heading="Using Abaca", body=HELP, body_use_markup=True)
         d.add_response("ok", "Got it")
         d.present(self)
 
@@ -487,8 +487,8 @@ class App(Adw.Application):
         q.connect("activate", lambda *_: self.quit())
         self.add_action(q)
         self.set_accels_for_action("app.quit", ["<Control>q"])
-        # the skein-drop GNOME Shell extension calls this when an app icon from
-        # the dock / app grid is dropped on Skein: (desktop id, x, y in the surface)
+        # the abaca-drop GNOME Shell extension calls this when an app icon from
+        # the dock / app grid is dropped on Abaca: (desktop id, x, y in the surface)
         da = Gio.SimpleAction.new("drop-app", GLib.VariantType.new("(sdd)"))
         da.connect("activate", self._drop_app)
         self.add_action(da)
@@ -508,8 +508,8 @@ class App(Adw.Application):
         if on:
             os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
             with open(AUTOSTART, "w") as f:
-                f.write("[Desktop Entry]\nType=Application\nName=Skein\n"
-                        f"Exec={os.path.join(HERE, 'bin', 'skein')} --background\n"
+                f.write("[Desktop Entry]\nType=Application\nName=Abaca\n"
+                        f"Exec={os.path.join(HERE, 'bin', 'abaca')} --background\n"
                         "Icon=audio-card\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n")
         elif os.path.exists(AUTOSTART):
             os.remove(AUTOSTART)
