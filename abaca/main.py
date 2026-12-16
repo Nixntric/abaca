@@ -54,13 +54,13 @@ Apps that are recording (a call, OBS…) appear on the far right with a wire \
 from the mic they listen to. Drag from a mic or virtual mic onto one, or drag \
 backwards from its socket to a mic, to switch what it records.
 
-<b>Apps before they play</b>
-Add → App or website (Shift+S), or drag an app from Files / a link from the \
-browser onto Abaca, to keep a block for it. Wire it now: when the app (or a \
-tab on that website) starts playing, it gets its own block wired the same way \
-(never grouped). Wire a mic into the block to choose what a calling app \
-(Signal, Discord…) records. Wiring a playing app is remembered for next time; \
-deleting its block keeps that, right-click → Forget undoes it.
+<b>App and website blocks</b>
+Every app and website that plays gets a block that stays until you delete it \
+(two tabs on a site = two blocks). When it plays again it comes back into the \
+same block, wired the same way. Add → App or website (Shift+S) makes one ahead \
+of time. A new block starts wired where that site/app last played; Delete keeps \
+that memory, right-click → Forget clears it. Wire a mic into a block to choose \
+what a calling app (Signal, Discord…) records.
 
 <b>Bluetooth</b>
 Paired speakers show even when off. Wire to one (or double-click it) to connect.
@@ -412,7 +412,7 @@ class Window(Adw.ApplicationWindow):
                 items = [("Rename…", lambda: self._entry_dialog(
                             "Rename", n.title, "Rename", lambda t: m.rename_bus(n.key, t))),
                          ("Unplug outputs (play normally)", lambda: m.silence(n.key))]
-                items += [("Remove block (keeps where it plays)", lambda: m.delete_bus(n.key)),
+                items += [("Delete block (still remembers where it plays)", lambda: m.delete_bus(n.key)),
                           (f"Forget where {n.title} plays", lambda: m.forget_pin(n.key))]
             elif n.kind == "bus":
                 items = [("Rename…", lambda: self._entry_dialog(

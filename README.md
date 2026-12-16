@@ -62,15 +62,15 @@ Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes: wiring, buses, EQs and their ban
 
 ## Apps before they play
 
-Add → App or website (Shift+S) keeps a block for an app (Signal, Spotify…) or a
-website (youtube.com) even while it's silent. Wire it now; when the app or a tab
-on that site starts playing, it gets its own block, wired where the block was
-(two tabs on the same site are two blocks, never grouped). Wire a mic into the
-block to choose what a calling app records.
+Every app and website that plays gets a block that stays on the canvas until you
+delete it, showing "Not playing" when it's quiet. When it plays again it comes back
+into the same block, wired the same way. Two tabs on the same site get two blocks,
+never grouped. Add → App or website (Shift+S) makes one ahead of time. Wire a mic
+into a block to choose what a calling app records.
 
-Abaca remembers by itself: drag a playing app or tab somewhere and that's where
-it plays next time. Deleting the block only takes it off the canvas; to really
-forget, right-click a playing tab → "Forget where … plays".
+Abaca also remembers where each site or app last played: a brand-new block (or one
+after you deleted the old) starts out wired there. Delete keeps that memory;
+right-click a block → "Forget where … plays" clears it.
 
 Drag a web link (the site icon in the address bar) or a .desktop file from Files
 onto Abaca to add one. Dragging straight from the dock or app grid needs the
