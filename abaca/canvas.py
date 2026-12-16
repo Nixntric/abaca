@@ -555,6 +555,7 @@ class Canvas(Gtk.Widget):
             return
         moved = math.hypot(dx, dy) > 4
         if d["mode"] == "move":
+            self.m.touch(d["node"].key)
             if moved:
                 self.m.save()
             self.m.history.commit(f"Move {d['node'].title}", changed=moved)

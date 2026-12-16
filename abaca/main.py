@@ -55,8 +55,8 @@ from the mic they listen to. Drag from a mic or virtual mic onto one, or drag \
 backwards from its socket to a mic, to switch what it records.
 
 <b>App and website blocks</b>
-Every app and website that plays gets a block that stays until you delete it \
-(two tabs on a site = two blocks). When it plays again it comes back into the \
+Every app and website that plays gets a block (two tabs on a site = two \
+blocks). Wired blocks stay until deleted; unwired ones go 3 minutes after they stop. When it plays again it comes back into the \
 same block, wired the same way. Add → App or website (Shift+S) makes one ahead \
 of time. A new block starts wired where that site/app last played; Delete keeps \
 that memory, right-click → Forget clears it. Wire a mic into a block to choose \

@@ -15,6 +15,7 @@ from . import pins as pinmod
 from .history import History, undoable
 from .pwgraph import BUS_PREFIX, SILENCE_NAME, VMIC_PREFIX
 
+TEMP_SECS = 180          # an unwired app/site block disappears after this long unused
 OUT_KINDS = ("sink", "bt", "bus", "eq", "vmic")
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "abaca")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -123,6 +124,7 @@ class Model(GObject.Object):
         self.hidden = {}          # stream id -> live stream/recorder of a remembered app
         self.follow_links = {}    # remembered stream id -> {dst key: [link ids]}
         self.rec_srcs = {}        # folded recorder id -> {src keys}
+        GLib.timeout_add_seconds(15, self._expire_tick)
         graph.connect("changed", lambda *_: self.rebuild())
         bluez.connect("changed", lambda *_: self.rebuild())
         bluez.connect("message", lambda _b, m: self.emit("message", m))
@@ -151,6 +153,10 @@ class Model(GObject.Object):
             if pc.pop("hidden", None):
                 cfg["pins"].remove(pc)
                 cfg["routes"].pop(f"pin:{pc['id']}", None)
+            # automatic blocks that were never wired become temporary
+            elif pc.get("ident") and not r and not pc.get("temp") \
+                    and not any(f"pin:{pc['id']}" in ds for ds in cfg["routes"].values()):
+                pc.update(temp=True, seen=time.time())
         return cfg
 
     def save(self):
@@ -363,7 +369,10 @@ class Model(GObject.Object):
             hidden[c.pw_id] = c
             del nodes[c.key]
             by_id[c.pw_id] = pin
+        now = time.time()
         for pin in pins.values():
+            if pin.pin.get("temp") and (pin.follow or pin.rec_follow):
+                pin.pin["seen"] = now       # the timeout counts from when it stops
             pin.active = any(x.active for x in pin.follow + pin.rec_follow)
             if pin.follow:
                 s0 = pin.follow[0]
@@ -505,15 +514,55 @@ class Model(GObject.Object):
         return "app:" + pinmod.norm((stream.props or {}).get("application.name") or stream.app)
 
     def _note(self, pk):
-        """The user wired a block: its site/app goes there from now on."""
+        """The user wired a block: its site/app goes there from now on, and the block
+        is kept. A block left with no wires is temporary again."""
         pc = self.virt_cfg(pk)
         if pc:
             self.config["memory"][self._ident(pc)] = list(self.routes(pk))
+            self._keep(pk, bool(self.routes(pk)))
+
+    def _keep(self, pk, keep):
+        pc = self.virt_cfg(pk)
+        if not pc:
+            return
+        if keep:
+            pc.pop("temp", None)
+        elif not any(pk in ds for ds in self.config["routes"].values()):   # no mic wired in either
+            pc["temp"] = True
+            pc["seen"] = time.time()
+
+    def touch(self, key):
+        """Something was done to a block: restart its timeout."""
+        pc = self.virt_cfg(key) if key.startswith("pin:") else None
+        if pc and pc.get("temp"):
+            pc["seen"] = time.time()
+
+    def _expire(self):
+        """Drop temporary (never wired) app/site blocks unused for TEMP_SECS."""
+        now = time.time()
+        busy = set(self.assign.values())
+        gone = [pc for pc in self.config["pins"] if pc.get("temp") and f"pin:{pc['id']}" not in busy
+                and now - pc.get("seen", 0) > TEMP_SECS]
+        for pc in gone:
+            key = f"pin:{pc['id']}"
+            self.config["pins"].remove(pc)
+            self.config["routes"].pop(key, None)
+            self.config["positions"].pop(key, None)
+            log(f"blocks           {key} timed out (never wired)")
+        if gone:
+            self.save()
+        return bool(gone)
+
+    def _expire_tick(self):
+        if self._expire():
+            self.rebuild()
+        return True
 
     def _assign_streams(self, streams):
         live = {c.pw_id for c in streams}
         ids = {f"pin:{p['id']}" for p in self.config["pins"]}
         self.assign = {sid: pk for sid, pk in self.assign.items() if sid in live and pk in ids}
+        self._expire()
         by_key = {f"pin:{p['id']}": p for p in self.config["pins"]}
         for c in sorted(streams, key=lambda c: c.pw_id):
             ident = self._ident(stream=c)
@@ -554,6 +603,8 @@ class Model(GObject.Object):
             key = f"pin:{pid}"
             if self.config["memory"].get(ident):
                 self.config["routes"][key] = list(self.config["memory"][ident])
+            else:
+                self.config["pins"][-1].update(temp=True, seen=time.time())
             self.assign[c.pw_id] = key
             log(f"blocks           new block {key} for stream {c.pw_id} ({ident}) routes={self.config['routes'].get(key)}")
             self.save()
@@ -684,6 +735,7 @@ class Model(GObject.Object):
             r = self.config["routes"].setdefault(src_key, [])
             if dst_key not in r:
                 r.append(dst_key)
+            self._keep(dst_key, True)
             for rec in dst.rec_follow:
                 self._attempts.pop(("pinrec", rec.pw_id), None)
             self.save()
@@ -968,6 +1020,7 @@ class Model(GObject.Object):
             self.set_eq_gain(key, i, g)
 
     def rename_bus(self, key, name):
+        self.touch(key)
         b = self.virt_cfg(key)
         if b and name.strip():
             b["name"] = name.strip()
@@ -1074,6 +1127,7 @@ class Model(GObject.Object):
             self.g.set_default(n.pw_id)
 
     def set_volume(self, key, v):
+        self.touch(key)
         n = self.nodes.get(key)
         if n and n.kind == "app":
             for st in n.follow:
@@ -1087,6 +1141,7 @@ class Model(GObject.Object):
             self.emit("changed")
 
     def toggle_mute(self, key):
+        self.touch(key)
         n = self.nodes.get(key)
         if n and n.kind == "app":
             for st in n.follow:

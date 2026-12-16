@@ -62,8 +62,10 @@ Ctrl+Z undoes, Ctrl+Shift+Z (or Ctrl+Y) redoes: wiring, buses, EQs and their ban
 
 ## Apps before they play
 
-Every app and website that plays gets a block that stays on the canvas until you
-delete it, showing "Not playing" when it's quiet. When it plays again it comes back
+Every app and website that plays gets a block. Once you wire it somewhere it stays
+on the canvas until you delete it, showing "Not playing" when it's quiet; a block
+you never wire disappears 3 minutes after it stops (moving it, changing its volume
+or renaming it restarts the 3 minutes). When it plays again it comes back
 into the same block, wired the same way. Two tabs on the same site get two blocks,
 never grouped. Add → App or website (Shift+S) makes one ahead of time. Wire a mic
 into a block to choose what a calling app records.
